@@ -12,15 +12,17 @@ const financialMovementRoutes = require(
 );
 const activityRoutes = require("./routes/activityRoutes");
 const authRoutes = require("./routes/authRoutes");
+const accountManagementRoutes = require("./routes/accountManagementRoutes");
 const dashboardRoutes = require("./routes/dashboardRoutes");
 const deviceRegistrationRoutes = require("./routes/deviceRegistrationRoutes");
 const { validateEnv, getCorsOrigin } = require("./config/env");
+const { redactUrlTokens } = require("./utils/invitationUtils");
 
 // Validate environment on application initialization
 validateEnv();
 const app = express();
 
-app.use(helmet());
+app.use(helmet({ referrerPolicy: { policy: "no-referrer" } }));
 app.use(
   cors({
     origin: getCorsOrigin(),
@@ -30,7 +32,7 @@ app.use(
 app.use(compression());
 app.use(express.json());
 
-// Safe development/staging diagnostic logger (redacts all sensitive payloads/headers)
+// Safe development/staging diagnostic logger (redacts all sensitive payloads/headers/tokens)
 app.use((req, res, next) => {
   const start = Date.now();
   const clientIp = req.ip || req.connection.remoteAddress;
@@ -38,7 +40,8 @@ app.use((req, res, next) => {
   res.on("finish", () => {
     const duration = Date.now() - start;
     if (process.env.NODE_ENV !== "test") {
-      console.log(`[HTTP ${res.statusCode}] ${req.method} ${req.originalUrl} (${duration}ms) from ${clientIp}`);
+      const safeUrl = redactUrlTokens(req.originalUrl);
+      console.log(`[HTTP ${res.statusCode}] ${req.method} ${safeUrl} (${duration}ms) from ${clientIp}`);
     }
   });
 
@@ -82,6 +85,8 @@ app.use(
 );
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/auth", authRoutes);
+app.use("/api/admin/accounts", accountManagementRoutes);
+app.use("/api/account-management", accountManagementRoutes);
 app.use("/api/dashboard", dashboardRoutes);
 app.use("/api/device-tokens", deviceRegistrationRoutes);
 

@@ -39,8 +39,10 @@ fun AppNavigation(
     val notifNavManager = application.container.notificationNavigationManager
     val deviceTokenManager = application.container.deviceTokenManager
     val sessionRepo = application.container.sessionRepository
+    val socketManager = application.container.socketManager
     val inAppManager = notificationRepo.inAppNotificationManager
     val popUpState by inAppManager.currentPopUp.collectAsStateWithLifecycle()
+    val currentSession by sessionRepo.userSessionFlow.collectAsStateWithLifecycle(initialValue = null)
 
     val logoutAction: () -> Unit = {
         SessionPreferences.setLoggedIn(context, false)
@@ -51,6 +53,12 @@ fun AppNavigation(
         }
         navController.navigate(Screen.Login.route) {
             popUpTo(0) { inclusive = true }
+        }
+    }
+
+    androidx.compose.runtime.LaunchedEffect(socketManager) {
+        socketManager.accountSuspendedFlow.collect {
+            logoutAction()
         }
     }
 
@@ -235,6 +243,26 @@ fun AppNavigation(
         }
         composable(route = Screen.Profile.route) {
             ProfileScreen(navController = navController, onLogout = logoutAction)
+        }
+        composable(route = Screen.AccountManagement.route) {
+            val session = currentSession
+            when {
+                session == null -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        androidx.compose.material3.CircularProgressIndicator()
+                    }
+                }
+                session.isSuperAdmin -> {
+                    AccountManagementScreen(navController = navController, onLogout = logoutAction)
+                }
+                else -> {
+                    androidx.compose.runtime.LaunchedEffect(Unit) {
+                        navController.navigate(Screen.Dashboard.route) {
+                            popUpTo(Screen.AccountManagement.route) { inclusive = true }
+                        }
+                    }
+                }
+            }
         }
         composable(route = Screen.Settings.route) {
             SettingsScreen(navController = navController, onLogout = logoutAction)

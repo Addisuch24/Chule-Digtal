@@ -30,24 +30,7 @@ async function ensureTestServerRunning(port = 5000) {
     },
   });
 
-  io.use((socket, next) => {
-    try {
-      const token = socket.handshake.auth.token;
-      if (!token) {
-        return next(new Error("Authentication token is required"));
-      }
-
-      const secret = getJwtSecret();
-      const decoded = jwt.verify(token, secret);
-      socket.user = {
-        id: decoded.id ?? decoded.userId,
-        username: decoded.username,
-      };
-      next();
-    } catch (err) {
-      next(new Error("Invalid or expired token"));
-    }
-  });
+  io.use(socketService.authenticateSocketHandshake);
 
   io.on("connection", (socket) => {
     const userId = socket.user?.id;

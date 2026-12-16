@@ -13,6 +13,9 @@ test("Environment & Production Hardening Suite", async (t) => {
   await t.test("1. Development mode allows fallback JWT secret without throwing", () => {
     delete process.env.NODE_ENV;
     delete process.env.JWT_SECRET;
+    delete process.env.CORS_ORIGIN;
+    delete process.env.DATABASE_URL;
+    delete process.env.SUPABASE_DB_URL;
 
     assert.doesNotThrow(() => validateEnv());
     assert.equal(getJwtSecret(), KNOWN_PLACEHOLDER_SECRET);

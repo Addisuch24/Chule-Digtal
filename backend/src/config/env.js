@@ -107,9 +107,31 @@ function getCorsOrigin() {
   return "*";
 }
 
+/**
+ * Returns the trusted web application base URL for constructing invitation links.
+ * Never derives URLs from untrusted HTTP Host or X-Forwarded-Host headers.
+ */
+function getWebAppUrl() {
+  const configured = (process.env.WEB_APP_URL || process.env.FRONTEND_URL || "").trim();
+  if (configured) {
+    return configured.replace(/\/+$/, "");
+  }
+
+  const corsOrigin = getCorsOrigin();
+  if (Array.isArray(corsOrigin)) {
+    const firstValid = corsOrigin.find((o) => /^https?:\/\//i.test(o));
+    if (firstValid) return firstValid.replace(/\/+$/, "");
+  } else if (typeof corsOrigin === "string" && /^https?:\/\//i.test(corsOrigin)) {
+    return corsOrigin.replace(/\/+$/, "");
+  }
+
+  return "http://localhost:5173";
+}
+
 module.exports = {
   validateEnv,
   getJwtSecret,
   getCorsOrigin,
+  getWebAppUrl,
   KNOWN_PLACEHOLDER_SECRET,
 };

@@ -88,14 +88,18 @@ class OrderIntegrationTest {
         customerRepository = CustomerRepositoryImpl(apiService)
         orderRepository = OrderRepositoryImpl(apiService)
 
-        // Authenticate with a test account so all subsequent calls carry the real JWT
+        // Authenticate with an invited test account (isolated per test class) so all subsequent calls carry the real JWT
         val username = "order_test_user_${java.util.UUID.randomUUID().toString().take(8)}_${System.currentTimeMillis()}"
-        val reg = authRepository.register("Order Test User", null, "$username@gmail.com", username, "orderPass123")
-        if (!reg.isSuccess) {
-            println("DEBUG REG ERROR: " + reg.exceptionOrNull()?.message)
-        }
-        assertTrue("Test registration must succeed: ${reg.exceptionOrNull()?.message}", reg.isSuccess)
-        val login = authRepository.login(username, "orderPass123")
+        val login = com.chuledigita.mobile.auth.IntegrationAuthHelper.authenticateTestUser(
+            baseUrl = localApiBaseUrl,
+            targetAuthRepo = authRepository,
+            fullName = "Order Test User",
+            phone = null,
+            email = "$username@gmail.com",
+            username = username,
+            password = "ignored",
+            cacheKey = "OrderIntegrationTest"
+        )
         assertTrue("Test login must succeed: ${login.exceptionOrNull()?.message}", login.isSuccess)
         assertNotNull("Session token must be present", fakeSessionRepository.getCachedToken())
     }

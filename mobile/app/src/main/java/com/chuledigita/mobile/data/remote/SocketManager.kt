@@ -32,6 +32,9 @@ class SocketManager(private val baseUrl: String) {
     private val _dashboardRefreshFlow = MutableSharedFlow<Unit>(replay = 0, extraBufferCapacity = 64)
     val dashboardRefreshFlow: SharedFlow<Unit> = _dashboardRefreshFlow.asSharedFlow()
 
+    private val _accountSuspendedFlow = MutableSharedFlow<String>(replay = 0, extraBufferCapacity = 8)
+    val accountSuspendedFlow: SharedFlow<String> = _accountSuspendedFlow.asSharedFlow()
+
     private val _connectionEvents = MutableSharedFlow<String>(extraBufferCapacity = 5)
     val connectionEvents: SharedFlow<String> = _connectionEvents.asSharedFlow()
 
@@ -146,6 +149,13 @@ class SocketManager(private val baseUrl: String) {
             socket?.on("customer:updated") {
                 logDebug("SocketManager", "Received customer:updated")
                 _dashboardRefreshFlow.tryEmit(Unit)
+            }
+            socket?.on("account:suspended") { args ->
+                val data = args.firstOrNull() as? JSONObject
+                val message = data?.optString("message", "Your account has been suspended.")
+                    ?: "Your account has been suspended."
+                logDebug("SocketManager", "Received account:suspended")
+                _accountSuspendedFlow.tryEmit(message)
             }
 
             socket?.connect()

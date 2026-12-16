@@ -25,8 +25,10 @@ class TokenStorage(private val context: Context) {
         private val KEY_USER_ID = longPreferencesKey("user_id")
         private val KEY_FULL_NAME = stringPreferencesKey("user_full_name")
         private val KEY_PHONE = stringPreferencesKey("user_phone")
+        private val KEY_EMAIL = stringPreferencesKey("user_email")
         private val KEY_USERNAME = stringPreferencesKey("user_username")
         private val KEY_IS_ACTIVE = booleanPreferencesKey("user_is_active")
+        private val KEY_ACCOUNT_ROLE = stringPreferencesKey("user_account_role")
     }
 
     /**
@@ -44,16 +46,20 @@ class TokenStorage(private val context: Context) {
         val id = preferences[KEY_USER_ID] ?: return@map null
         val fullName = preferences[KEY_FULL_NAME] ?: ""
         val phone = preferences[KEY_PHONE] ?: ""
+        val email = preferences[KEY_EMAIL]
         val username = preferences[KEY_USERNAME] ?: ""
         val isActive = preferences[KEY_IS_ACTIVE] ?: true
+        val accountRole = preferences[KEY_ACCOUNT_ROLE] ?: "NORMAL_MEMBER"
 
         UserSession(
             id = id,
             fullName = fullName,
             phone = phone,
+            email = email,
             username = username,
             isActive = isActive,
-            token = token
+            token = token,
+            accountRole = accountRole
         )
     }
 
@@ -66,8 +72,14 @@ class TokenStorage(private val context: Context) {
             preferences[KEY_USER_ID] = session.id
             preferences[KEY_FULL_NAME] = session.fullName
             preferences[KEY_PHONE] = session.phone
+            if (session.email != null) {
+                preferences[KEY_EMAIL] = session.email
+            } else {
+                preferences.remove(KEY_EMAIL)
+            }
             preferences[KEY_USERNAME] = session.username
             preferences[KEY_IS_ACTIVE] = session.isActive
+            preferences[KEY_ACCOUNT_ROLE] = session.accountRole
         }
     }
 

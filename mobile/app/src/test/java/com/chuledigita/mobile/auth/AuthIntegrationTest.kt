@@ -110,99 +110,96 @@ class AuthIntegrationTest {
     }
 
     @Test
-    fun testRegister_duplicateUsername_returnsFailure() = runBlocking {
-        // "chule" is the existing active administrator user in the database
+    fun testRegister_withoutInvitation_returnsFailure() = runBlocking {
         val result = authRepository.register(
-            fullName = "Duplicate Chule",
+            invitationLink = "",
+            fullName = "Uninvited User",
             phone = null,
-            email = "chule_dup@gmail.com",
-            username = "chule",
+            email = "uninvited@gmail.com",
+            username = "uninvited_${System.currentTimeMillis()}",
             password = "securePassword123"
         )
-        assertTrue("Registration with existing username must fail", result.isFailure)
-        val message = result.exceptionOrNull()?.message ?: ""
-        assertTrue(
-            "Error should state username already exists: $message",
-            message.contains("Username already exists", ignoreCase = true)
-        )
+        assertTrue("Public registration without invitation must fail", result.isFailure)
     }
 
     @Test
-    fun testRegister_shortPassword_returnsFailure() = runBlocking {
+    fun testRegister_invalidInvitation_returnsFailure() = runBlocking {
         val timestamp = System.currentTimeMillis()
         val result = authRepository.register(
-            fullName = "Short Pass User",
+            invitationLink = "http://localhost:5173/register?invite=invalid_token_12345678901234567890",
+            fullName = "Invalid Invite User",
             phone = null,
-            email = "shortpass_$timestamp@gmail.com",
-            username = "shortpass_$timestamp",
-            password = "12"
+            email = "invalid_$timestamp@gmail.com",
+            username = "invalid_$timestamp",
+            password = "validPassword123"
         )
-        assertTrue("Registration with short password must fail", result.isFailure)
-        val message = result.exceptionOrNull()?.message ?: ""
-        assertTrue(
-            "Error should state password length: $message",
-            message.contains("at least 4 characters", ignoreCase = true) || message.contains("Password", ignoreCase = true)
-        )
+        assertTrue("Registration with invalid invitation must fail", result.isFailure)
     }
 
     @Test
-    fun testRegistration_and_login_lifecycle_with_profile_retrieval() = runBlocking {
-        val timestamp = System.currentTimeMillis()
-        val uniqueUsername = "user_$timestamp"
-        val uniqueEmail = "user_$timestamp@gmail.com"
-        val testPassword = "validPassword123"
-        val testFullName = "Automated Test User"
-
-        // 1. Register new user with 5 required fields
-        val regResult = authRepository.register(
-            fullName = testFullName,
-            phone = "0912345678",
-            email = uniqueEmail,
-            username = uniqueUsername,
-            password = testPassword
+    fun testValidateInvitation_invalidLink_returnsFailure() = runBlocking {
+        val result = authRepository.validateInvitation(
+            "http://localhost:5173/register?invite=invalid_token_12345678901234567890"
         )
-        assertTrue("Registration must succeed: ${regResult.exceptionOrNull()?.message}", regResult.isSuccess)
-        val member = regResult.getOrNull()
-        assertNotNull(member)
-        assertEquals(testFullName, member!!.name)
+        assertTrue("Invalid invitation validation must fail", result.isFailure)
+    }
 
-        // 2. Verify registration does NOT log the user in automatically
-        assertNull("Registration must not automatically set token", fakeSessionRepository.getCachedToken())
+    @Test
+    fun testInvitationRegistration_login_profileUpdate_and_normalMemberAuthorization() = runBlocking {
+        val ts = System.currentTimeMillis()
+        val username = "auth_test_user_$ts"
+        val email = "$username@gmail.com"
+        val password = "AuthTest_${java.util.UUID.randomUUID()}!"
+        val inviteUrl = IntegrationAuthHelper.createLocalTestInvitationUrl(localApiBaseUrl, email)
 
-        // 3. Login with newly created user with INCORRECT password -> must fail
-        val wrongPassResult = authRepository.login(uniqueUsername, "wrongPass1234")
-        assertTrue("Login with incorrect password must fail", wrongPassResult.isFailure)
+        try {
+            // 1. Validate invitation succeeds and returns bound email
+            val validateRes = authRepository.validateInvitation(inviteUrl)
+            assertTrue("Valid test invitation must validate: ${validateRes.exceptionOrNull()?.message}", validateRes.isSuccess)
+            assertEquals(email, validateRes.getOrNull()?.email)
 
-        // 4. Login with newly created user with CORRECT password -> must succeed
-        val loginResult = authRepository.login(uniqueUsername, testPassword)
-        assertTrue("Login must succeed: ${loginResult.exceptionOrNull()?.message}", loginResult.isSuccess)
-        val session = loginResult.getOrNull()
-        assertNotNull(session)
-        assertEquals(uniqueUsername, session!!.username)
-        assertTrue("Token must be a valid non-empty JWT", session.token.startsWith("eyJ"))
+            // 2. Email mismatch fails
+            val mismatchRes = authRepository.register(
+                invitationLink = inviteUrl,
+                fullName = "Mismatch User",
+                phone = null,
+                email = "wrong_$email",
+                username = "wrong_$username",
+                password = password
+            )
+            assertTrue("Email mismatch must be rejected", mismatchRes.isFailure)
 
-        // 5. Verify token was cached in SessionRepository
-        assertEquals("Cached token must match session token", session.token, fakeSessionRepository.getCachedToken())
+            // 3. Valid registration succeeds and creates NORMAL_MEMBER
+            val regRes = authRepository.register(
+                invitationLink = inviteUrl,
+                fullName = "Auth Lifecycle User",
+                phone = "0911000222",
+                email = email,
+                username = username,
+                password = password
+            )
+            assertTrue("Invited registration must succeed: ${regRes.exceptionOrNull()?.message}", regRes.isSuccess)
+            assertEquals("NORMAL_MEMBER", regRes.getOrNull()?.role)
 
-        // 6. Test GET /api/auth/me profile endpoint with Bearer token
-        val profileResult = authRepository.getProfile()
-        assertTrue("Get profile must succeed: ${profileResult.exceptionOrNull()?.message}", profileResult.isSuccess)
-        val profileSession = profileResult.getOrNull()!!
-        assertEquals(testFullName, profileSession.fullName)
-        assertEquals(uniqueEmail, profileSession.email)
-        assertEquals(uniqueUsername, profileSession.username)
+            // 4. Reusing consumed invitation fails
+            val reuseVal = authRepository.validateInvitation(inviteUrl)
+            assertTrue("Reusing consumed invitation must fail", reuseVal.isFailure)
 
-        // 7. Test protected request with injected Bearer token
-        val protectedResponse = apiService.getAllCustomers()
-        assertTrue("Authenticated request to /customers must return HTTP 200", protectedResponse.isSuccessful)
-        assertEquals(200, protectedResponse.code())
+            // 5. Login succeeds and profile retrieval/update works
+            val loginRes = authRepository.login(username, password)
+            assertTrue("Login must succeed: ${loginRes.exceptionOrNull()?.message}", loginRes.isSuccess)
+            assertEquals("NORMAL_MEMBER", loginRes.getOrNull()?.accountRole)
 
-        // 8. Test logout
-        authRepository.logout()
-        assertNull("Logout must clear the cached token", fakeSessionRepository.getCachedToken())
+            val profUpdate = authRepository.updateProfile("Auth Lifecycle Updated", "0911999000")
+            assertTrue("Profile update must succeed", profUpdate.isSuccess)
+            assertEquals("Auth Lifecycle Updated", profUpdate.getOrNull()?.fullName)
 
-        // 9. Test protected request after logout (without token)
-        val unauthResponse = apiService.getAllCustomers()
-        assertEquals("Request without token must return HTTP 401 Unauthorized", 401, unauthResponse.code())
+            // 6. Normal member is rejected (403) from Super Admin account management endpoint
+            val adminRes = apiService.getMembers()
+            assertEquals("Normal member must get 403 on Super Admin endpoint", 403, adminRes.code())
+        } finally {
+            authRepository.logout()
+            IntegrationAuthHelper.cleanupTestUser(username)
+        }
     }
 }

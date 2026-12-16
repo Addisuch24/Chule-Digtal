@@ -1,6 +1,5 @@
 package com.chuledigita.mobile.ui.screens
 
-import android.util.Patterns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
@@ -8,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.chuledigita.mobile.ChuleApplication
+import com.chuledigita.mobile.data.remote.model.ValidateInvitationDataDto
 import com.chuledigita.mobile.domain.repository.AuthRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
- * ViewModel managing registration form state and family member creation for [SignUpScreen].
+ * ViewModel managing two-step invitation validation and family member registration for [SignUpScreen].
  */
 class SignUpViewModel(
     private val authRepository: AuthRepository
@@ -24,6 +24,47 @@ class SignUpViewModel(
     private val _uiState = MutableStateFlow<SignUpUiState>(SignUpUiState.Idle)
     val uiState: StateFlow<SignUpUiState> = _uiState.asStateFlow()
 
+    private val _verifiedInvitation = MutableStateFlow<ValidateInvitationDataDto?>(null)
+    val verifiedInvitation: StateFlow<ValidateInvitationDataDto?> = _verifiedInvitation.asStateFlow()
+
+    private var verifiedInvitationLink: String = ""
+
+    fun validateInvitation(invitationLink: String) {
+        val trimmed = invitationLink.trim()
+        if (trimmed.isBlank()) {
+            _uiState.value = SignUpUiState.Error("Please paste the invitation link received from the Super Admin.")
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.value = SignUpUiState.Loading
+            val result = authRepository.validateInvitation(trimmed)
+            result.fold(
+                onSuccess = { data ->
+                    verifiedInvitationLink = trimmed
+                    _verifiedInvitation.value = data
+                    _uiState.value = SignUpUiState.InvitationVerified(
+                        invitationLink = trimmed,
+                        invitation = data
+                    )
+                },
+                onFailure = { error ->
+                    _verifiedInvitation.value = null
+                    verifiedInvitationLink = ""
+                    _uiState.value = SignUpUiState.Error(
+                        error.message ?: "Invitation link is invalid, expired, or revoked."
+                    )
+                }
+            )
+        }
+    }
+
+    fun clearVerifiedInvitation() {
+        _verifiedInvitation.value = null
+        verifiedInvitationLink = ""
+        _uiState.value = SignUpUiState.Idle
+    }
+
     fun register(
         fullName: String,
         phone: String,
@@ -31,9 +72,15 @@ class SignUpViewModel(
         username: String,
         password: String
     ) {
+        val invitation = _verifiedInvitation.value
+        if (invitation == null || verifiedInvitationLink.isBlank()) {
+            _uiState.value = SignUpUiState.Error("Please validate your invitation link first.")
+            return
+        }
+
         val trimmedFullName = fullName.trim()
         val trimmedPhone = phone.trim().ifBlank { null }
-        val trimmedEmail = email.trim()
+        val lockedEmail = (invitation.email ?: email).trim()
         val trimmedUsername = username.trim()
 
         if (trimmedFullName.isBlank()) {
@@ -41,12 +88,12 @@ class SignUpViewModel(
             return
         }
 
-        if (trimmedEmail.isBlank()) {
+        if (lockedEmail.isBlank()) {
             _uiState.value = SignUpUiState.Error("Google account email is required.")
             return
         }
 
-        if (!Patterns.EMAIL_ADDRESS.matcher(trimmedEmail).matches()) {
+        if (!EMAIL_REGEX.matches(lockedEmail)) {
             _uiState.value = SignUpUiState.Error("Please enter a valid Google account email address.")
             return
         }
@@ -69,15 +116,18 @@ class SignUpViewModel(
         viewModelScope.launch {
             _uiState.value = SignUpUiState.Loading
             val result = authRepository.register(
+                invitationLink = verifiedInvitationLink,
                 fullName = trimmedFullName,
                 phone = trimmedPhone,
-                email = trimmedEmail,
+                email = lockedEmail,
                 username = trimmedUsername,
                 password = password
             )
 
             result.fold(
                 onSuccess = { member ->
+                    _verifiedInvitation.value = null
+                    verifiedInvitationLink = ""
                     _uiState.value = SignUpUiState.Success(
                         familyMember = member,
                         message = "Account registered successfully! Please sign in with your username and password."
@@ -93,10 +143,14 @@ class SignUpViewModel(
     }
 
     fun resetState() {
+        _verifiedInvitation.value = null
+        verifiedInvitationLink = ""
         _uiState.value = SignUpUiState.Idle
     }
 
     companion object {
+        private val EMAIL_REGEX = Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")
+
         val Factory: ViewModelProvider.Factory = viewModelFactory {
             initializer {
                 val application = (this[APPLICATION_KEY] as ChuleApplication)

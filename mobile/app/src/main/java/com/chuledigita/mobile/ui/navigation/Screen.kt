@@ -36,6 +36,7 @@ sealed class Screen(val route: String) {
     }
     data object Notifications : Screen("notifications")
     data object Profile : Screen("profile")
+    data object AccountManagement : Screen("account_management")
     data object Settings : Screen("settings")
     
     // For backwards compatibility during transition
