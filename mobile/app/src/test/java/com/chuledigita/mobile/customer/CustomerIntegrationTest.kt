@@ -89,7 +89,8 @@ class CustomerIntegrationTest {
             email = "$username@gmail.com",
             username = username,
             password = "ignored",
-            cacheKey = "CustomerIntegrationTest"
+            cacheKey = "CustomerIntegrationTest",
+            targetSessionRepo = fakeSessionRepository
         )
         assertTrue("Test login must succeed: ${login.exceptionOrNull()?.message}", login.isSuccess)
         assertNotNull("Session token must be present", fakeSessionRepository.getCachedToken())

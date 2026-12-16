@@ -2,6 +2,7 @@ package com.chuledigita.mobile.auth
 
 import com.chuledigita.mobile.data.repository.AuthRepositoryImpl
 import com.chuledigita.mobile.domain.model.UserSession
+import com.chuledigita.mobile.domain.repository.SessionRepository
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
@@ -22,7 +23,8 @@ object IntegrationAuthHelper {
         val username: String,
         val email: String,
         val password: String,
-        val fullName: String
+        val fullName: String,
+        val session: UserSession? = null
     )
 
     private val classAccountCache = ConcurrentHashMap<String, ProvisionedAccount>()
@@ -123,13 +125,18 @@ object IntegrationAuthHelper {
         email: String,
         username: String,
         password: String,
-        cacheKey: String? = null
+        cacheKey: String? = null,
+        targetSessionRepo: SessionRepository? = null
     ): Result<UserSession> {
         assertLocalUrl(baseUrl)
 
         if (cacheKey != null) {
             val cached = classAccountCache[cacheKey]
             if (cached != null) {
+                if (cached.session != null && targetSessionRepo != null) {
+                    targetSessionRepo.saveSession(cached.session)
+                    return Result.success(cached.session)
+                }
                 val relogin = targetAuthRepo.login(cached.username, cached.password)
                 if (relogin.isSuccess) {
                     return relogin
@@ -164,7 +171,8 @@ object IntegrationAuthHelper {
                 username = username,
                 email = email,
                 password = ephemeralPassword,
-                fullName = fullName
+                fullName = fullName,
+                session = loginRes.getOrNull()
             )
         }
         return loginRes

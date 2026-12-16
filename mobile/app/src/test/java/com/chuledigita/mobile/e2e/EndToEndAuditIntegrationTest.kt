@@ -122,7 +122,8 @@ class EndToEndAuditIntegrationTest {
             email = "$userA@gmail.com",
             username = userA,
             password = "ignored",
-            cacheKey = "EndToEndAuditIntegrationTest_A"
+            cacheKey = "EndToEndAuditIntegrationTest_A",
+            targetSessionRepo = sessionRepoA
         )
         assertTrue("Session A login must succeed: ${loginA.exceptionOrNull()?.message}", loginA.isSuccess)
 
@@ -153,7 +154,8 @@ class EndToEndAuditIntegrationTest {
             email = "$userB@gmail.com",
             username = userB,
             password = "ignored",
-            cacheKey = "EndToEndAuditIntegrationTest_B"
+            cacheKey = "EndToEndAuditIntegrationTest_B",
+            targetSessionRepo = sessionRepoB
         )
         assertTrue("Session B login must succeed: ${loginB.exceptionOrNull()?.message}", loginB.isSuccess)
 

@@ -20,11 +20,11 @@ export function getSocketUrl() {
       console.warn("[Socket] Localhost socket URL detected on remote host; falling back to production socket URL.");
       return PROD_SOCKET_URL;
     }
-    return envSocketUrl;
+    return envSocketUrl.replace(/\/+$/, "");
   }
 
   if (envApiUrl) {
-    const derived = envApiUrl.replace(/\/api\/?$/, "");
+    const derived = envApiUrl.replace(/\/api\/?$/, "").replace(/\/+$/, "");
     if (isRemoteHost && /^(https?:\/\/)?(localhost|127\.0\.0\.1)(:\d+)?/i.test(derived)) {
       return PROD_SOCKET_URL;
     }
@@ -48,23 +48,67 @@ export function isVercelServerlessUrl(url) {
   }
 }
 
-export function isSocketSupported() {
-  if (metaEnv.VITE_DISABLE_SOCKET === "true") {
+export function isSocketSupported(envOverride = metaEnv) {
+  if (envOverride?.VITE_DISABLE_SOCKET === "true") {
     return false;
   }
 
   const socketUrl = getSocketUrl();
-  // Vercel serverless deployments do not support persistent Socket.IO / WebSocket connections
-  if (!socketUrl || isVercelServerlessUrl(socketUrl)) {
-    return false;
-  }
-
-  return true;
+  return Boolean(socketUrl);
 }
 
-const socket = io(getSocketUrl(), {
-  autoConnect: false,
-  reconnection: isSocketSupported(),
+export function getSocketConfig(envOverride = metaEnv) {
+  const supported = isSocketSupported(envOverride);
+  return {
+    autoConnect: false,
+    transports: ["websocket"],
+    upgrade: false,
+    reconnection: supported,
+    reconnectionAttempts: 10,
+    reconnectionDelay: 1000,
+    reconnectionDelayMax: 15000,
+    randomizationFactor: 0.5,
+    timeout: 15000,
+  };
+}
+
+const socket = io(getSocketUrl(), getSocketConfig());
+
+function isTerminalAuthError(message) {
+  const text = String(message || "").toLowerCase();
+  return (
+    text.includes("suspended") ||
+    text.includes("inactive") ||
+    text.includes("revoked") ||
+    text.includes("deleted") ||
+    text.includes("account not found")
+  );
+}
+
+socket.io?.on?.("reconnect_attempt", () => {
+  const token = typeof localStorage !== "undefined" ? localStorage.getItem("token") : null;
+  if (!token) {
+    socket.disconnect();
+    return;
+  }
+  socket.auth = { token };
+});
+
+socket.on("connect_error", (err) => {
+  if (isTerminalAuthError(err?.message)) {
+    socket.disconnect();
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem("token");
+      localStorage.removeItem("user");
+    }
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+      window.dispatchEvent(
+        new CustomEvent("chule:auth-invalidated", {
+          detail: { message: err?.message || "Session is no longer active." },
+        })
+      );
+    }
+  }
 });
 
 export function connectSocket() {

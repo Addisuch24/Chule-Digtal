@@ -17,10 +17,21 @@ const dashboardRoutes = require("./routes/dashboardRoutes");
 const deviceRegistrationRoutes = require("./routes/deviceRegistrationRoutes");
 const { validateEnv, getCorsOrigin } = require("./config/env");
 const { redactUrlTokens } = require("./utils/invitationUtils");
+const socketService = require("./services/socketService");
 
 // Validate environment on application initialization
 validateEnv();
 const app = express();
+
+const trustProxyHops = process.env.TRUST_PROXY_HOPS
+  ? Number(process.env.TRUST_PROXY_HOPS)
+  : (process.env.VERCEL === "1" || process.env.NODE_ENV === "production" ? 1 : 0);
+app.set("trust proxy", trustProxyHops);
+
+app.use(async (_req, _res, next) => {
+  await socketService.ensureAdapterReady();
+  next();
+});
 
 app.use(helmet({ referrerPolicy: { policy: "no-referrer" } }));
 app.use(
@@ -35,7 +46,8 @@ app.use(express.json());
 // Safe development/staging diagnostic logger (redacts all sensitive payloads/headers/tokens)
 app.use((req, res, next) => {
   const start = Date.now();
-  const clientIp = req.ip || req.connection.remoteAddress;
+  const { getTrustedClientIp } = require("./utils/clientIp");
+  const clientIp = getTrustedClientIp(req);
 
   res.on("finish", () => {
     const duration = Date.now() - start;

@@ -120,7 +120,8 @@ class RealTimeSyncIntegrationTest {
             email = "$usernameA@gmail.com",
             username = usernameA,
             password = "ignored",
-            cacheKey = "RealTimeSyncIntegrationTest_A"
+            cacheKey = "RealTimeSyncIntegrationTest_A",
+            targetSessionRepo = sessionRepoA
         )
         assertTrue("User A login must succeed: ${loginA.exceptionOrNull()?.message}", loginA.isSuccess)
 
@@ -151,7 +152,8 @@ class RealTimeSyncIntegrationTest {
             email = "$usernameB@gmail.com",
             username = usernameB,
             password = "ignored",
-            cacheKey = "RealTimeSyncIntegrationTest_B"
+            cacheKey = "RealTimeSyncIntegrationTest_B",
+            targetSessionRepo = sessionRepoB
         )
         assertTrue("User B login must succeed: ${loginB.exceptionOrNull()?.message}", loginB.isSuccess)
 

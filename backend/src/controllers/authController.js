@@ -1,7 +1,8 @@
 const authService = require("../services/authService");
+const { getTrustedClientIp } = require("../utils/clientIp");
 
 function getClientIp(req) {
-  return req.ip || req.connection?.remoteAddress || null;
+  return getTrustedClientIp(req);
 }
 
 async function login(req, res) {

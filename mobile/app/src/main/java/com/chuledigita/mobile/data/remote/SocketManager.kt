@@ -3,7 +3,9 @@ package com.chuledigita.mobile.data.remote
 import android.util.Log
 import com.chuledigita.mobile.BuildConfig
 import io.socket.client.IO
+import io.socket.client.Manager
 import io.socket.client.Socket
+import io.socket.engineio.client.transports.WebSocket
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -12,11 +14,16 @@ import java.net.URISyntaxException
 
 /**
  * Manages the lifecycle and events of the Socket.IO real-time connection.
+ * Configured for direct WebSocket transport (compatible with Vercel Fluid Compute WebSockets)
+ * and bounded exponential reconnection with token re-authentication.
  */
 class SocketManager(private val baseUrl: String) {
 
     private var socket: Socket? = null
-    
+    @Volatile
+    private var currentToken: String? = null
+    private var tokenProvider: (() -> String?)? = null
+
     private val _notificationsFlow = MutableSharedFlow<JSONObject>(replay = 0, extraBufferCapacity = 64)
     val notificationsFlow: SharedFlow<JSONObject> = _notificationsFlow.asSharedFlow()
 
@@ -42,6 +49,9 @@ class SocketManager(private val baseUrl: String) {
         const val EVENT_CONNECTED = "connected"
         const val EVENT_DISCONNECTED = "disconnected"
         const val EVENT_RECONNECTING = "reconnecting"
+        const val RECONNECT_ATTEMPTS = 10
+        const val RECONNECT_DELAY_MS = 1000L
+        const val RECONNECT_DELAY_MAX_MS = 15000L
     }
 
     private fun logDebug(tag: String, message: String) {
@@ -56,47 +66,87 @@ class SocketManager(private val baseUrl: String) {
         }
     }
 
+    private fun isTerminalAuthError(reason: Any?): Boolean {
+        val text = reason?.toString()?.lowercase() ?: return false
+        return text.contains("suspended") ||
+            text.contains("inactive") ||
+            text.contains("revoked") ||
+            text.contains("deleted") ||
+            text.contains("account not found")
+    }
+
     /**
      * Connects to the socket server using the provided JWT token for authentication.
      */
-    fun connect(token: String) {
-        if (socket != null) return
+    fun connect(token: String, latestTokenProvider: (() -> String?)? = null) {
+        if (latestTokenProvider != null) {
+            this.tokenProvider = latestTokenProvider
+        }
+        if (socket != null) {
+            if (currentToken != token) {
+                disconnect()
+            } else {
+                return
+            }
+        }
+        currentToken = token
 
         try {
+            val authMap = mutableMapOf<String, String>("token" to token)
             val options = IO.Options.builder()
-                .setAuth(mapOf("token" to token))
+                .setAuth(authMap)
+                .setTransports(arrayOf(WebSocket.NAME))
+                .setUpgrade(false)
                 .setForceNew(true)
                 .setReconnection(true)
-                .setReconnectionAttempts(Int.MAX_VALUE)
-                .setReconnectionDelay(1000)
-                .setReconnectionDelayMax(5000)
+                .setReconnectionAttempts(RECONNECT_ATTEMPTS)
+                .setReconnectionDelay(RECONNECT_DELAY_MS)
+                .setReconnectionDelayMax(RECONNECT_DELAY_MAX_MS)
+                .setRandomizationFactor(0.5)
                 .build()
 
             // Remove 'api/' suffix from base URL for socket connection if present
             val socketUrl = baseUrl.removeSuffix("api/").removeSuffix("/")
-            socket = IO.socket(socketUrl, options)
+            val instance = IO.socket(socketUrl, options)
+            socket = instance
 
-            socket?.on(Socket.EVENT_CONNECT) {
+            instance.io()?.on(Manager.EVENT_RECONNECT_ATTEMPT) {
+                val refreshed = tokenProvider?.invoke()?.takeIf { it.isNotBlank() } ?: currentToken
+                if (refreshed.isNullOrBlank()) {
+                    disconnect()
+                } else {
+                    currentToken = refreshed
+                    authMap["token"] = refreshed
+                }
+                _connectionEvents.tryEmit(EVENT_RECONNECTING)
+            }
+
+            instance.on(Socket.EVENT_CONNECT) {
                 logDebug("SocketManager", "Connected to socket server")
                 _connectionEvents.tryEmit(EVENT_CONNECTED)
             }
 
-            socket?.on(Socket.EVENT_DISCONNECT) {
+            instance.on(Socket.EVENT_DISCONNECT) {
                 logDebug("SocketManager", "Disconnected from socket server")
                 _connectionEvents.tryEmit(EVENT_DISCONNECTED)
             }
 
-            socket?.on("reconnect") {
+            instance.on("reconnect") {
                 logDebug("SocketManager", "Reconnected to socket server")
                 _connectionEvents.tryEmit(EVENT_CONNECTED)
             }
 
-            socket?.on(Socket.EVENT_CONNECT_ERROR) { args ->
-                logError("SocketManager", "Connection error: ${args.firstOrNull()}")
+            instance.on(Socket.EVENT_CONNECT_ERROR) { args ->
+                val reason = args.firstOrNull()
+                logError("SocketManager", "Connection error: $reason")
+                if (isTerminalAuthError(reason)) {
+                    disconnect()
+                    _accountSuspendedFlow.tryEmit("Your session is no longer active. Please sign in again.")
+                }
             }
 
             // Real-time notification event from verified backend contract
-            socket?.on("notification:new") { args ->
+            instance.on("notification:new") { args ->
                 val data = args.firstOrNull() as? JSONObject
                 if (data != null) {
                     logDebug("SocketManager", "Received notification: $data")
@@ -104,7 +154,7 @@ class SocketManager(private val baseUrl: String) {
                 }
             }
 
-            socket?.on("notification:deleted") { args ->
+            instance.on("notification:deleted") { args ->
                 val data = args.firstOrNull() as? JSONObject
                 val id = data?.optString("notificationId", data.optString("id", ""))
                 if (!id.isNullOrBlank()) {
@@ -113,7 +163,7 @@ class SocketManager(private val baseUrl: String) {
                 }
             }
 
-            socket?.on("notification:bulk_deleted") { args ->
+            instance.on("notification:bulk_deleted") { args ->
                 val data = args.firstOrNull() as? JSONObject
                 val idsArray = data?.optJSONArray("notificationIds") ?: data?.optJSONArray("ids")
                 val idsList = mutableListOf<String>()
@@ -128,29 +178,29 @@ class SocketManager(private val baseUrl: String) {
                 }
             }
 
-            socket?.on("notification:all_deleted") {
+            instance.on("notification:all_deleted") {
                 logDebug("SocketManager", "Received notification:all_deleted")
                 _notificationAllDeletedFlow.tryEmit(Unit)
             }
 
             // Real-time dashboard refresh and customer change events
-            socket?.on("dashboard:refresh") {
+            instance.on("dashboard:refresh") {
                 logDebug("SocketManager", "Received dashboard:refresh")
                 _dashboardRefreshFlow.tryEmit(Unit)
             }
-            socket?.on("customer:deleted") {
+            instance.on("customer:deleted") {
                 logDebug("SocketManager", "Received customer:deleted")
                 _dashboardRefreshFlow.tryEmit(Unit)
             }
-            socket?.on("customer:created") {
+            instance.on("customer:created") {
                 logDebug("SocketManager", "Received customer:created")
                 _dashboardRefreshFlow.tryEmit(Unit)
             }
-            socket?.on("customer:updated") {
+            instance.on("customer:updated") {
                 logDebug("SocketManager", "Received customer:updated")
                 _dashboardRefreshFlow.tryEmit(Unit)
             }
-            socket?.on("account:suspended") { args ->
+            instance.on("account:suspended") { args ->
                 val data = args.firstOrNull() as? JSONObject
                 val message = data?.optString("message", "Your account has been suspended.")
                     ?: "Your account has been suspended."
@@ -158,7 +208,7 @@ class SocketManager(private val baseUrl: String) {
                 _accountSuspendedFlow.tryEmit(message)
             }
 
-            socket?.connect()
+            instance.connect()
         } catch (e: URISyntaxException) {
             logError("SocketManager", "Invalid socket URL", e)
         }
@@ -168,6 +218,8 @@ class SocketManager(private val baseUrl: String) {
      * Disconnects and releases resources.
      */
     fun disconnect() {
+        currentToken = null
+        socket?.io()?.off(Manager.EVENT_RECONNECT_ATTEMPT)
         socket?.disconnect()
         socket?.off()
         socket = null

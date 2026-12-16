@@ -62,9 +62,11 @@ function MainLayout() {
     };
 
     socket.on("account:suspended", handleSuspended);
+    window.addEventListener("chule:auth-invalidated", handleSuspended);
     return () => {
       active = false;
       socket.off("account:suspended", handleSuspended);
+      window.removeEventListener("chule:auth-invalidated", handleSuspended);
     };
   }, [navigate]);
 

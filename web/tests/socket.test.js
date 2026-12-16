@@ -3,55 +3,41 @@ import assert from "node:assert";
 import socket, {
   isVercelServerlessUrl,
   isSocketSupported,
+  getSocketConfig,
   connectSocket,
   getSocketUrl,
 } from "../src/services/socket.js";
 import { normalizeApiUrl } from "../src/services/api.js";
 
-describe("Socket Service Configuration & Fallback", () => {
-  it("correctly identifies Vercel serverless URLs as unsupported for WebSockets", () => {
+describe("Socket Service Configuration & Vercel Fluid Compute Support", () => {
+  it("supports WebSocket-first Socket.IO on Vercel Fluid Compute URLs unless explicitly disabled", () => {
     assert.strictEqual(
       isVercelServerlessUrl("https://chule-digita-backend.vercel.app"),
-      true,
-      "Production Vercel backend domain must be identified as serverless"
+      true
     );
+    assert.strictEqual(isSocketSupported({}), true);
     assert.strictEqual(
-      isVercelServerlessUrl("https://chule-digtal.vercel.app"),
-      true,
-      "Vercel frontend domain must be identified as serverless"
+      isSocketSupported({ VITE_DISABLE_SOCKET: "true" }),
+      false
     );
-    assert.strictEqual(
-      isVercelServerlessUrl("http://localhost:5000"),
-      false,
-      "Localhost backend must not be identified as serverless"
-    );
-    assert.strictEqual(
-      isVercelServerlessUrl("http://127.0.0.1:5000"),
-      false,
-      "Local IP backend must not be identified as serverless"
-    );
-    assert.strictEqual(
-      isVercelServerlessUrl("https://socket.chuledigital.com"),
-      false,
-      "Custom dedicated socket host must not be blocked"
-    );
+    assert.ok(getSocketUrl().length > 0);
   });
 
-  it("ensures socket does not initiate unsupported retries when targeting serverless backend", () => {
-    const isSupported = isSocketSupported();
-    const url = getSocketUrl();
-
-    if (isVercelServerlessUrl(url)) {
-      assert.strictEqual(isSupported, false, "Must return false for serverless URL");
-      assert.strictEqual(socket.connected, false, "Socket must not be connected");
-      // Invoking connectSocket must remain an inert no-op
-      connectSocket();
-      assert.strictEqual(socket.connected, false, "Socket connection must not be initiated on serverless backend");
-    }
+  it("enforces websocket-only transport and bounded exponential reconnection", () => {
+    const config = getSocketConfig({});
+    assert.deepStrictEqual(config.transports, ["websocket"]);
+    assert.strictEqual(config.upgrade, false);
+    assert.strictEqual(config.autoConnect, false);
+    assert.strictEqual(config.reconnection, true);
+    assert.strictEqual(config.reconnectionAttempts, 10);
+    assert.strictEqual(config.reconnectionDelay, 1000);
+    assert.strictEqual(config.reconnectionDelayMax, 15000);
   });
 
   it("ensures socket instance is safely initialized without autoConnect", () => {
     assert.strictEqual(socket.connected, false, "Socket must not auto-connect on import");
+    connectSocket();
+    assert.strictEqual(socket.connected, false, "No connection without auth token");
   });
 
   it("normalizes API URLs to ensure /api suffix is present exactly once", () => {

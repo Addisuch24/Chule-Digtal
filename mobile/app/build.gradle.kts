@@ -18,8 +18,12 @@ android {
     }
 
     buildTypes {
+        val productionApiUrl = (project.findProperty("CHULE_PRODUCTION_API_URL") as? String)
+            ?.takeIf { it.isNotBlank() }
+            ?: "https://chule-digita-backend.vercel.app/api/"
+
         debug {
-            buildConfigField("String", "PRODUCTION_API_URL", "\"https://api.chuledigital.com/api/\"")
+            buildConfigField("String", "PRODUCTION_API_URL", "\"$productionApiUrl\"")
             buildConfigField("Boolean", "ENFORCE_HTTPS", "false")
         }
         release {
@@ -28,7 +32,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            buildConfigField("String", "PRODUCTION_API_URL", "\"https://api.chuledigital.com/api/\"")
+            buildConfigField("String", "PRODUCTION_API_URL", "\"$productionApiUrl\"")
             buildConfigField("Boolean", "ENFORCE_HTTPS", "true")
 
             // Release signing configuration dynamically loaded from environment variables

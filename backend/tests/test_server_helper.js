@@ -1,10 +1,4 @@
-const http = require("http");
-const app = require("../src/app");
-const { Server } = require("socket.io");
-const socketService = require("../src/services/socketService");
-
-const jwt = require("jsonwebtoken");
-const { getJwtSecret } = require("../src/config/env");
+const { createRealtimeServer } = require("../src/realtime/createRealtimeServer");
 
 let activeServer = null;
 
@@ -22,24 +16,8 @@ async function ensureTestServerRunning(port = 5000) {
     return { created: false, url: `http://localhost:${port}` };
   }
 
-  const httpServer = http.createServer(app);
-  const io = new Server(httpServer, {
-    cors: {
-      origin: "*",
-      credentials: true,
-    },
-  });
-
-  io.use(socketService.authenticateSocketHandshake);
-
-  io.on("connection", (socket) => {
-    const userId = socket.user?.id;
-    if (userId) {
-      socket.join(`user:${userId}`);
-    }
-  });
-
-  socketService.initializeSocket(io);
+  const { httpServer, ensureReady } = createRealtimeServer();
+  await ensureReady();
 
   await new Promise((resolve, reject) => {
     httpServer.listen(port, "localhost", () => resolve());

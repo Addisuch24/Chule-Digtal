@@ -1,4 +1,6 @@
-// Primary entry point for serverless deployment platforms (e.g. Vercel)
-const app = require("./src/app");
+// Primary entry point for Vercel Functions (Fluid Compute + WebSockets + REST)
+const { createRealtimeServer } = require("./src/realtime/createRealtimeServer");
 
-module.exports = app;
+const { httpServer } = createRealtimeServer();
+
+module.exports = httpServer;

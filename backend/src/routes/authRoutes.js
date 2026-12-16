@@ -1,25 +1,24 @@
 const express = require("express");
 const authController = require("../controllers/authController");
 const { authenticateToken } = require("../middleware/authMiddleware");
-const { createRateLimiter } = require("../middleware/rateLimitMiddleware");
+const {
+  createRateLimiter,
+  RATE_LIMIT_POLICIES,
+} = require("../middleware/rateLimitMiddleware");
 
 const router = express.Router();
 
-const invitationValidationLimiter = createRateLimiter({
-  windowMs: 15 * 60 * 1000,
-  max: 40,
-  keyPrefix: "invite_validate",
-  message: "Too many invitation validation attempts. Please wait and try again.",
-});
+const loginLimiter = createRateLimiter(RATE_LIMIT_POLICIES.login);
+const invitationValidationLimiter = createRateLimiter(
+  RATE_LIMIT_POLICIES.invitationValidation
+);
+const registrationLimiter = createRateLimiter(RATE_LIMIT_POLICIES.registration);
+const profileUpdateLimiter = createRateLimiter(RATE_LIMIT_POLICIES.profileUpdate);
+const passwordChangeLimiter = createRateLimiter(
+  RATE_LIMIT_POLICIES.passwordChange
+);
 
-const registrationLimiter = createRateLimiter({
-  windowMs: 15 * 60 * 1000,
-  max: 20,
-  keyPrefix: "auth_register",
-  message: "Too many registration attempts. Please wait and try again.",
-});
-
-router.post("/login", authController.login);
+router.post("/login", loginLimiter, authController.login);
 router.post(
   "/invitations/validate",
   invitationValidationLimiter,
@@ -27,7 +26,17 @@ router.post(
 );
 router.post("/register", registrationLimiter, authController.register);
 router.get("/me", authenticateToken, authController.getProfile);
-router.patch("/me", authenticateToken, authController.updateProfile);
-router.patch("/me/password", authenticateToken, authController.changePassword);
+router.patch(
+  "/me",
+  authenticateToken,
+  profileUpdateLimiter,
+  authController.updateProfile
+);
+router.patch(
+  "/me/password",
+  authenticateToken,
+  passwordChangeLimiter,
+  authController.changePassword
+);
 
 module.exports = router;

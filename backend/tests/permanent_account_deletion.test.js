@@ -9,6 +9,7 @@ const accountAuditModel = require("../src/models/accountAuditModel");
 const accountManagementService = require("../src/services/accountManagementService");
 const authService = require("../src/services/authService");
 const { getJwtSecret } = require("../src/config/env");
+const { resetRateLimiters } = require("../src/middleware/rateLimitMiddleware");
 
 function createInMemoryDeletionStore() {
   const members = new Map([
@@ -220,6 +221,7 @@ test("Permanent Account Deletion Security & Transaction Suite (Isolated Mock)", 
   }
 
   t.before(async () => {
+    resetRateLimiters();
     store = createInMemoryDeletionStore();
     mockPool = createMockPool(store);
 
@@ -250,7 +252,12 @@ test("Permanent Account Deletion Security & Transaction Suite (Isolated Mock)", 
     apiBase = `http://127.0.0.1:${port}/api`;
   });
 
+  t.beforeEach(() => {
+    resetRateLimiters();
+  });
+
   t.after(async () => {
+    resetRateLimiters();
     authModel.findFamilyMemberById = origFindById;
     authModel.findFamilyMemberByUsername = origFindByUsername;
     accountManagementService.deleteMember = origDeleteMemberService;
