@@ -1,5 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert");
+const bcrypt = require("bcryptjs");
 const pool = require("../src/config/db");
 const orderModel = require("../src/models/orderModel");
 const { ensureTestServerRunning } = require("./test_server_helper");
@@ -27,14 +28,15 @@ test("Order State Machine, Security & Health Endpoints", async (t) => {
 
   t.before(async () => {
     await ensureTestServerRunning(5000);
-    // Register and login a test user
-    const regRes = await apiRequest("/auth/register", "POST", {
-      fullName: "Order Test Admin",
-      username: testUsername,
-      email: `${testUsername}@gmail.com`,
-      password: "testPassword123",
-    });
-    assert.strictEqual(regRes.status, 201, "Registration should succeed");
+    // Provision an isolated test user in DB and log in (since public /auth/register requires an invitation)
+    const passwordHash = await bcrypt.hash("testPassword123", 10);
+    const insertRes = await pool.query(
+      `INSERT INTO family_members (full_name, email, username, password_hash, is_active)
+       VALUES ($1, $2, $3, $4, 1)
+       RETURNING id`,
+      ["Order Test Admin", `${testUsername}@gmail.com`, testUsername, passwordHash]
+    );
+    testUserId = insertRes.rows[0].id;
 
     const loginRes = await apiRequest("/auth/login", "POST", {
       username: testUsername,
@@ -42,15 +44,18 @@ test("Order State Machine, Security & Health Endpoints", async (t) => {
     });
     assert.strictEqual(loginRes.status, 200, "Login should succeed");
     authToken = loginRes.body.data.token;
-    testUserId = loginRes.body.data.user.id;
   });
 
   t.after(async () => {
+    if (testUserId) {
+      await pool.query("DELETE FROM notifications WHERE recipient_id = $1", [testUserId]).catch(() => {});
+      await pool.query("DELETE FROM activities WHERE actor_id = $1", [testUserId]).catch(() => {});
+    }
     if (testOrderId) {
       await pool.query("DELETE FROM orders WHERE id = $1", [testOrderId]).catch(() => {});
     }
     if (testUserId) {
-      await pool.query("DELETE FROM family_members WHERE id = $1", [testUserId]).catch(() => {});
+      await pool.query("DELETE FROM family_members WHERE id = $1 AND account_role = 'NORMAL_MEMBER'", [testUserId]).catch(() => {});
     }
   });
 

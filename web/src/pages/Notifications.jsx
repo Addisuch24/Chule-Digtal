@@ -116,8 +116,14 @@ function Notifications() {
   }, []);
 
   useEffect(() => {
+    let hasConnectedBefore = false;
+
     function handleSocketConnect() {
       setSocketState("connected");
+      if (hasConnectedBefore) {
+        loadNotifications(false, 1);
+      }
+      hasConnectedBefore = true;
     }
     function handleSocketDisconnect() {
       setSocketState("disconnected");

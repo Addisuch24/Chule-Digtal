@@ -111,10 +111,18 @@ class RealTimeSyncIntegrationTest {
         financialRepoA = FinancialRepositoryImpl(apiServiceA)
         customerRepoA = CustomerRepositoryImpl(apiServiceA)
 
-        val usernameA = "realtime_user_a_${UUID.randomUUID().toString().take(6)}"
-        val regA = authRepoA.register("Realtime User A", null, "$usernameA@gmail.com", usernameA, "pass1234")
-        assertTrue("User A registration must succeed: ${regA.exceptionOrNull()?.message}", regA.isSuccess)
-        val loginA = authRepoA.login(usernameA, "pass1234")
+        val usernameA = "realtime_user_a_${UUID.randomUUID().toString().take(6)}_${System.currentTimeMillis()}"
+        val loginA = com.chuledigita.mobile.auth.IntegrationAuthHelper.authenticateTestUser(
+            baseUrl = localApiBaseUrl,
+            targetAuthRepo = authRepoA,
+            fullName = "Realtime User A",
+            phone = null,
+            email = "$usernameA@gmail.com",
+            username = usernameA,
+            password = "ignored",
+            cacheKey = "RealTimeSyncIntegrationTest_A",
+            targetSessionRepo = sessionRepoA
+        )
         assertTrue("User A login must succeed: ${loginA.exceptionOrNull()?.message}", loginA.isSuccess)
 
         // --- Setup Session B ---
@@ -135,10 +143,18 @@ class RealTimeSyncIntegrationTest {
         financialRepoB = FinancialRepositoryImpl(apiServiceB)
         customerRepoB = CustomerRepositoryImpl(apiServiceB)
 
-        val usernameB = "realtime_user_b_${UUID.randomUUID().toString().take(6)}"
-        val regB = authRepoB.register("Realtime User B", null, "$usernameB@gmail.com", usernameB, "pass1234")
-        assertTrue("User B registration must succeed: ${regB.exceptionOrNull()?.message}", regB.isSuccess)
-        val loginB = authRepoB.login(usernameB, "pass1234")
+        val usernameB = "realtime_user_b_${UUID.randomUUID().toString().take(6)}_${System.currentTimeMillis()}"
+        val loginB = com.chuledigita.mobile.auth.IntegrationAuthHelper.authenticateTestUser(
+            baseUrl = localApiBaseUrl,
+            targetAuthRepo = authRepoB,
+            fullName = "Realtime User B",
+            phone = null,
+            email = "$usernameB@gmail.com",
+            username = usernameB,
+            password = "ignored",
+            cacheKey = "RealTimeSyncIntegrationTest_B",
+            targetSessionRepo = sessionRepoB
+        )
         assertTrue("User B login must succeed: ${loginB.exceptionOrNull()?.message}", loginB.isSuccess)
 
         // Connect Session B's real-time Socket.IO and Notification Repository

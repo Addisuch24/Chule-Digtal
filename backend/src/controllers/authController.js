@@ -1,4 +1,9 @@
 const authService = require("../services/authService");
+const { getTrustedClientIp } = require("../utils/clientIp");
+
+function getClientIp(req) {
+  return getTrustedClientIp(req);
+}
 
 async function login(req, res) {
   try {
@@ -18,10 +23,7 @@ async function login(req, res) {
       });
     }
 
-    const result = await authService.login(
-      username.trim(),
-      password
-    );
+    const result = await authService.login(username.trim(), password);
 
     if (!result) {
       return res.status(401).json({
@@ -36,6 +38,14 @@ async function login(req, res) {
       data: result,
     });
   } catch (error) {
+    if (error.code === "ACCOUNT_SUSPENDED") {
+      return res.status(error.statusCode || 403).json({
+        success: false,
+        code: "ACCOUNT_SUSPENDED",
+        message: error.message,
+      });
+    }
+
     console.error("[AUTH DIAGNOSTIC] Login exception:", error.message);
 
     return res.status(500).json({
@@ -45,16 +55,57 @@ async function login(req, res) {
   }
 }
 
+async function validateInvitation(req, res) {
+  try {
+    const invitationInput =
+      req.body?.invitationLink ?? req.body?.token ?? req.body?.invitationToken ?? "";
+
+    const data = await authService.validateInvitation(invitationInput);
+
+    return res.status(200).json({
+      success: true,
+      message: "Invitation is valid",
+      data,
+    });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        code: error.code,
+        message: error.message,
+      });
+    }
+
+    console.error("[AUTH DIAGNOSTIC] Validate invitation error:", error.message);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to validate invitation",
+    });
+  }
+}
+
 async function register(req, res) {
   try {
     const {
+      invitationLink,
+      invitationToken,
+      token,
       fullName,
       phone,
       email,
       googleAccount,
       username,
       password,
-    } = req.body;
+    } = req.body || {};
+
+    const invitationInput = invitationLink ?? invitationToken ?? token ?? "";
+    if (!invitationInput || !String(invitationInput).trim()) {
+      return res.status(400).json({
+        success: false,
+        code: "INVITATION_REQUIRED",
+        message: "A valid invitation link is required to register.",
+      });
+    }
 
     const nameToUse = fullName || req.body.name;
     const emailToUse = email || googleAccount;
@@ -66,19 +117,14 @@ async function register(req, res) {
       });
     }
 
-    if (!emailToUse || !emailToUse.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Google account email is required",
-      });
-    }
-
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(emailToUse.trim())) {
-      return res.status(400).json({
-        success: false,
-        message: "Please enter a valid Google account email address",
-      });
+    if (emailToUse && emailToUse.trim()) {
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      if (!emailRegex.test(emailToUse.trim())) {
+        return res.status(400).json({
+          success: false,
+          message: "Please enter a valid Google account email address",
+        });
+      }
     }
 
     if (!username || !username.trim()) {
@@ -102,13 +148,15 @@ async function register(req, res) {
       });
     }
 
-    const result = await authService.register(
-      nameToUse.trim(),
-      phone ? phone.trim() : null,
-      emailToUse.trim(),
-      username.trim(),
-      password
-    );
+    const result = await authService.register({
+      invitationInput,
+      fullName: nameToUse.trim(),
+      phone: phone ? phone.trim() : null,
+      email: emailToUse ? emailToUse.trim() : null,
+      username: username.trim(),
+      password,
+      ipAddress: getClientIp(req),
+    });
 
     return res.status(201).json({
       success: true,
@@ -116,19 +164,11 @@ async function register(req, res) {
       data: result,
     });
   } catch (error) {
-    console.error("Registration error:", error);
-
-    if (error.code === "USERNAME_EXISTS") {
-      return res.status(409).json({
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
         success: false,
-        message: "Username already exists",
-      });
-    }
-
-    if (error.code === "EMAIL_EXISTS") {
-      return res.status(409).json({
-        success: false,
-        message: "Google account email is already registered",
+        code: error.code,
+        message: error.message,
       });
     }
 
@@ -148,6 +188,7 @@ async function register(req, res) {
       });
     }
 
+    console.error("[AUTH DIAGNOSTIC] Registration error:", error.message);
     return res.status(500).json({
       success: false,
       message: "Family member registration failed",
@@ -173,7 +214,7 @@ async function getProfile(req, res) {
       data: userProfile,
     });
   } catch (error) {
-    console.error("Get profile error:", error);
+    console.error("[AUTH DIAGNOSTIC] Get profile error:", error.message);
     return res.status(500).json({
       success: false,
       message: "Failed to retrieve user profile",
@@ -181,8 +222,154 @@ async function getProfile(req, res) {
   }
 }
 
+async function updateProfile(req, res) {
+  try {
+    const body = req.body || {};
+
+    const forbiddenPrivilegeFields = [
+      "account_role",
+      "accountRole",
+      "role",
+      "is_active",
+      "isActive",
+      "suspended_at",
+      "suspendedAt",
+      "suspended_by",
+      "suspendedBy",
+      "token_version",
+      "tokenVersion",
+    ];
+    for (const field of forbiddenPrivilegeFields) {
+      if (Object.prototype.hasOwnProperty.call(body, field)) {
+        return res.status(403).json({
+          success: false,
+          message: "Account privileges and status cannot be modified via profile updates",
+        });
+      }
+    }
+
+    if (
+      (Object.prototype.hasOwnProperty.call(body, "email") &&
+        body.email !== req.user.email) ||
+      (Object.prototype.hasOwnProperty.call(body, "username") &&
+        body.username !== req.user.username)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Email and username cannot be changed via profile updates",
+      });
+    }
+
+    const fullName = body.fullName ?? body.full_name;
+    const phone = body.phone;
+
+    if (!fullName || !String(fullName).trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "Full name is required",
+      });
+    }
+
+    if (String(fullName).trim().length > 150) {
+      return res.status(400).json({
+        success: false,
+        message: "Full name must be 150 characters or less",
+      });
+    }
+
+    if (phone && String(phone).trim().length > 30) {
+      return res.status(400).json({
+        success: false,
+        message: "Phone number must be 30 characters or less",
+      });
+    }
+
+    const updatedProfile = await authService.updateProfile(
+      req.user.id,
+      {
+        fullName: String(fullName).trim(),
+        phone: phone ? String(phone).trim() : null,
+      },
+      getClientIp(req)
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Profile updated successfully",
+      data: updatedProfile,
+    });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+    console.error("[AUTH DIAGNOSTIC] Update profile error:", error.message);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update profile",
+    });
+  }
+}
+
+async function changePassword(req, res) {
+  try {
+    const { currentPassword, newPassword } = req.body || {};
+
+    if (!currentPassword) {
+      return res.status(400).json({
+        success: false,
+        message: "Current password is required",
+      });
+    }
+
+    if (!newPassword || String(newPassword).length < 4) {
+      return res.status(400).json({
+        success: false,
+        message: "New password must be at least 4 characters",
+      });
+    }
+
+    if (currentPassword === newPassword) {
+      return res.status(400).json({
+        success: false,
+        message: "New password must be different from your current password",
+      });
+    }
+
+    const result = await authService.changePassword(
+      req.user.id,
+      { currentPassword, newPassword },
+      getClientIp(req)
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Password updated successfully",
+      data: result,
+    });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        code: error.code,
+        message: error.message,
+      });
+    }
+    console.error("[AUTH DIAGNOSTIC] Change password error:", error.message);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to change password",
+    });
+  }
+}
+
 module.exports = {
   login,
+  validateInvitation,
   register,
   getProfile,
+  updateProfile,
+  changePassword,
 };

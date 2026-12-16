@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
+import api from "../services/api";
 import socket from "../services/socket";
 import "./MainLayout.css";
 
-const navigation = [
+const baseNavigation = [
   { to: "/dashboard", label: "Dashboard", marker: "01" },
   { to: "/customers", label: "Notes", marker: "02" },
   { to: "/orders", label: "Orders", marker: "03" },
@@ -15,8 +16,18 @@ const navigation = [
 function MainLayout() {
   const navigate = useNavigate();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const user = JSON.parse(localStorage.getItem("user") || "null");
+  const [user, setUser] = useState(() =>
+    JSON.parse(localStorage.getItem("user") || "null")
+  );
   const userName = user?.full_name || user?.username || "Family member";
+  const isSuperAdmin = user?.account_role === "SUPER_ADMIN";
+
+  const navigation = isSuperAdmin
+    ? [
+        ...baseNavigation,
+        { to: "/accounts", label: "Account Management", marker: "07" },
+      ]
+    : baseNavigation;
 
   function handleLogout() {
     socket.disconnect();
@@ -24,6 +35,40 @@ function MainLayout() {
     localStorage.removeItem("user");
     navigate("/login", { replace: true });
   }
+
+  useEffect(() => {
+    let active = true;
+
+    async function syncUser() {
+      try {
+        const res = await api.get("/auth/me");
+        const liveUser = res.data?.data;
+        if (active && liveUser) {
+          setUser(liveUser);
+          localStorage.setItem("user", JSON.stringify(liveUser));
+        }
+      } catch {
+        // 401 handled globally by api interceptor
+      }
+    }
+
+    syncUser();
+
+    const handleSuspended = () => {
+      socket.disconnect();
+      localStorage.removeItem("token");
+      localStorage.removeItem("user");
+      navigate("/login", { replace: true });
+    };
+
+    socket.on("account:suspended", handleSuspended);
+    window.addEventListener("chule:auth-invalidated", handleSuspended);
+    return () => {
+      active = false;
+      socket.off("account:suspended", handleSuspended);
+      window.removeEventListener("chule:auth-invalidated", handleSuspended);
+    };
+  }, [navigate]);
 
   return (
     <div className="layout">

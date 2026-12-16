@@ -1,78 +1,116 @@
-# Chule Digita — Backend Production Deployment Guide
-## Phase 3: Supabase PostgreSQL 17 Migration
+# Chule Digital — Vercel, Supabase & Upstash Production Deployment Guide
 
-This guide details the deployment configuration and runtime specifications for the Express backend migrated to **Supabase PostgreSQL 17.11**.
-
----
-
-## 1. Hosting Architecture & Platform Selection
-
-Because the backend uses persistent bidirectional WebSockets (`socket.io`) for real-time mobile and web push notifications alongside standard HTTP REST endpoints, serverless platforms with execution time caps (such as AWS Lambda or Vercel Functions) are **not** recommended.
-
-### Recommended Target Platforms
-
-1. **Render (Recommended)**
-   - **Service Type**: Web Service (Node.js runtime).
-   - **Build Command**: `npm install --omit=dev`
-   - **Start Command**: `node src/server.js`
-   - **Health Check Path**: `/api/health`
-   - **WebSocket Support**: Full persistent WebSocket support enabled by default.
-   - **Secret Files**: Mount `certs/prod-ca-2021.crt` or rely on the bundled CA root.
-
-2. **Railway**
-   - **Service Type**: Node.js Service with automatic GitHub deploy triggers.
-   - **Start Command**: `npm start`
-   - **Networking**: Public domain with automatic HTTPS/WSS termination.
-
-3. **Fly.io / AWS ECS / DigitalOcean App Platform**
-   - Standard container or Node.js VM instance.
+This guide documents the production architecture for Chule Digital using:
+- **Vercel Functions (Fluid Compute)** for REST APIs and native Socket.IO WebSockets ([backend/index.js](index.js), [backend/vercel.json](vercel.json))
+- **Vercel Static/Vite Hosting** for the React Web client (`web/`)
+- **Supabase PostgreSQL** (via pooled connection)
+- **Upstash Redis** for distributed rate limiting (`@upstash/ratelimit` + `@upstash/redis`) and cross-instance Socket.IO coordination (`@socket.io/redis-adapter` + `ioredis`)
 
 ---
 
-## 2. Required Production Environment Variables
+## 1. Vercel Project Architecture & Fluid Compute
 
-Never commit real secrets or `.env` to Git. Configure these variables directly in your hosting provider's dashboard:
+1. **Backend Vercel Project (`Root Directory: backend`)**
+   - **Entry Point**: `index.js` exports the `http.Server` (`createRealtimeServer()`) without calling `.listen()`.
+   - **Fluid Compute**: Explicitly enabled in `backend/vercel.json` (`"fluid": true`) and must remain enabled in **Vercel Project Settings → Functions → Fluid Compute**.
+   - **Routing**: `backend/vercel.json` rewrites `/(.*)` → `/index.js` so both `/api/*` REST endpoints and `/socket.io/*` WebSocket upgrades reach the exported server.
+   - **WebSocket Transport**: Both Web (`web/src/services/socket.js`) and Android (`SocketManager.kt`) connect using `transports: ["websocket"]` directly (`upgrade: false`) to avoid multi-request HTTP long-polling across serverless instances.
+   - **Connection Lifespan & Recovery**: Fluid Compute pins each WebSocket to the accepting instance until instance lifecycle/execution limits cycle the connection. Both Web and Android use bounded exponential reconnect (`1s`–`15s`, max `10` attempts), refresh JWTs before reconnect attempts, and recover missed notifications via persistent REST (`GET /api/notifications/recipient/:recipientId`).
 
-| Variable | Description | Example / Format | Enforced in Production? |
+2. **Web Vercel Project (`Root Directory: web`)**
+   - **Framework**: Vite (`npm run build`, output `dist/`).
+   - **Routing**: `web/vercel.json` excludes `/api` from SPA fallback rewrites.
+
+3. **Local Development (`backend/src/server.js`)**
+   - Runs `npm start` (`node src/server.js`), awaits database connectivity + optional Redis adapter init, and binds HTTP + Socket.IO on `PORT` (default `5000`).
+
+---
+
+## 2. Environment Variable Matrix (Names & Scopes Only)
+
+Never commit `.env` files, database passwords, JWT secrets, or Upstash tokens.
+
+### Backend (`Root Directory: backend`)
+
+| Variable Name | Local Dev | Vercel Preview | Vercel Production | Purpose |
+|---|---|---|---|---|
+| `NODE_ENV` | `development` | `production` (or Vercel default) | `production` | Enables strict production env checks & fail-closed rate limiting |
+| `PORT` | Set (e.g. `5000`) | Managed by Vercel | Managed by Vercel | Local HTTP/Socket listen port only |
+| `JWT_SECRET` | Local random secret | Unique preview secret (`>= 32` chars) | High-entropy prod secret (`>= 32` chars) | Signs & verifies REST and Socket.IO JWTs |
+| `JWT_EXPIRES_IN` | Optional (`7d`) | Optional (`7d`) | Set (`7d`) | JWT expiration window |
+| `DATABASE_URL` | Optional (uses `PG*`) | Staging/non-prod DB URL (never prod data) | Supabase Pooler URL (`:6543`, `?sslmode=require`) | PostgreSQL connection string |
+| `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` | Local `127.0.0.1` / `chule_digital_local` | Required only if `DATABASE_URL` omitted | Required only if `DATABASE_URL` omitted | Discrete DB parameters |
+| `PGSSLROOTCERT` | Unset locally | Optional (`certs/prod-ca-2021.crt`) | `certs/prod-ca-2021.crt` | Supabase CA verification |
+| `PGMAX_CONNECTIONS` | Optional (`10`) | Recommended `1`–`2` | Recommended `1`–`2` | Prevents pool exhaustion across concurrent serverless instances |
+| `CORS_ORIGIN` | `http://localhost:5173` | Preview web URL(s) | Exact production web origin(s), comma-separated | Wildcard `*` forbidden in `NODE_ENV=production` |
+| `WEB_APP_URL` | `http://localhost:5173` | Preview web URL | Exact production web origin | Base URL used when generating invitation links |
+| `TRUST_PROXY_HOPS` | Optional (`0`) | Optional (defaults to `1` on Vercel) | Optional (defaults to `1` on Vercel) | Governs Express `trust proxy` when resolving client IP |
+| `UPSTASH_REDIS_REST_URL` | Unset (in-memory fallback) | Preview Upstash REST URL | Production Upstash REST URL (`https://...`) | Used by `@upstash/redis` and `@upstash/ratelimit` |
+| `UPSTASH_REDIS_REST_TOKEN` | Unset (in-memory fallback) | Preview Upstash REST token | Production Upstash REST token | Auth token for Upstash REST rate limiting |
+| `UPSTASH_REDIS_URL` | Optional local Redis / unset | Preview Upstash TLS URL (`rediss://...`) | Production Upstash TLS URL (`rediss://...`) | Used by `ioredis` + `@socket.io/redis-adapter` for cross-instance room emit & remote disconnect |
+
+### Web (`Root Directory: web`)
+
+| Variable Name | Local Dev | Vercel Preview | Vercel Production | Purpose |
+|---|---|---|---|---|
+| `VITE_API_URL` | `http://localhost:5000/api` | Preview backend `/api` URL | Production backend `/api` URL | REST API base URL |
+| `VITE_SOCKET_URL` | `http://localhost:5000` | Preview backend origin | Production backend origin | Socket.IO server origin (`wss://...` via WebSocket transport) |
+| `VITE_DISABLE_SOCKET` | Optional (`false`) | Optional (`false`) | Optional (`false`) | Emergency kill-switch to disable client WebSockets |
+
+### Android (`mobile/`)
+
+| Variable / Property | Local Debug Build | Release Build | Purpose |
 |---|---|---|---|
-| `NODE_ENV` | Runtime environment | `production` | **Yes** |
-| `PORT` | HTTP/WebSocket listening port | `5000` (or injected by platform) | Default `5000` |
-| `JWT_SECRET` | Cryptographic signing secret for JWTs | High-entropy hex (`openssl rand -hex 32`) | **Yes** (>= 32 chars, no placeholders) |
-| `JWT_EXPIRES_IN` | Token validity duration | `7d` | Default `7d` |
-| `CORS_ORIGIN` | Comma-separated list of trusted client origins | `https://app.chuledigital.com,https://admin.chuledigital.com` | **Yes** (wildcard `*` forbidden) |
-| `DATABASE_URL` | Supabase Session Pooler or direct connection URL | `postgresql://postgres.[ref]:[pw]@aws-0-eu-central-1.pooler.supabase.com:6543/postgres` | **Yes** (or discrete `PG*` below) |
-| `PGHOST` | Supabase host (if not using `DATABASE_URL`) | `aws-0-eu-west-2.pooler.supabase.com` | If `DATABASE_URL` absent |
-| `PGPORT` | PostgreSQL port | `5432` (direct) or `6543` (pooler) | Default `5432` |
-| `PGUSER` | Database user | `postgres.[project_ref]` | If `DATABASE_URL` absent |
-| `PGPASSWORD` | Database password | Secure password | If `DATABASE_URL` absent |
-| `PGDATABASE` | Database name | `postgres` | Default `postgres` |
-| `PGSSLROOTCERT` | Path to Supabase root CA certificate | `certs/prod-ca-2021.crt` | Verified on startup |
+| `PRODUCTION_API_URL` (`app/build.gradle.kts`) | Uses debug LAN/emulator preset | Authoritative HTTPS production backend `/api/` URL | Must match deployed backend origin before Play/release distribution |
+| `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD` | Unused | Set in release build environment | Dynamic release APK signing (never committed) |
 
 ---
 
-## 3. Database Connectivity & TLS Verification
+## 3. Upstash Redis Setup in Vercel Dashboard
 
-- The backend connects to Supabase PostgreSQL using the official Node.js `pg` driver with a shared `Pool`.
-- Strict TLS certificate verification is enforced when connecting to Supabase endpoints using `certs/prod-ca-2021.crt` (`rejectUnauthorized: true`).
-- 64-bit PostgreSQL integers (`INT8`/`BIGINT`, OID 20) are parsed to JavaScript numbers via `types.setTypeParser` to preserve complete backward-compatibility with web and Android clients.
-- `keepAlive: true` is configured to prevent connection resets and pool starvation.
-
----
-
-## 4. Health Checks & Monitoring Endpoints
-
-- **Liveness Check**: `GET /api/health`
-  - Returns `200 OK` if the Express HTTP server is active and receiving traffic.
-- **Readiness Check**: `GET /api/health/ready`
-  - Performs a lightweight query (`SELECT 1`) against Supabase PostgreSQL.
-  - Returns `200 OK` when healthy, or `503 Service Unavailable` if the database is unreachable.
+1. Open your **Vercel Dashboard → Storage** (or **Integrations → Upstash Redis**) and provision an Upstash Redis database (keep Preview and Production databases separate).
+2. Connect the Upstash database to the **Backend** Vercel project for **Preview** and **Production**.
+3. Confirm all three Redis variables are present on the Backend Vercel project:
+   - `UPSTASH_REDIS_REST_URL`
+   - `UPSTASH_REDIS_REST_TOKEN`
+   - `UPSTASH_REDIS_URL` (from Upstash Console **TLS/Redis URL**, `rediss://default:<password>@<host>:6379`; if the integration provides `REDIS_URL` or `KV_URL`, `socketService.js` reads those automatically as fallbacks too).
+4. Verify **Fluid Compute** is enabled on the Backend project (**Settings → Functions → Fluid Compute**).
 
 ---
 
-## 5. Security & Authorization Checklist
+## 4. Rate-Limiting Policy Summary
 
-- [x] **Row Level Security (RLS)**: Public tables have `rowsecurity=true` enabled in Supabase PostgreSQL.
-- [x] **Parameterized Queries**: All queries across all models strictly use parameterized `$1`, `$2` placeholders, preventing SQL injection.
-- [x] **Privileged Credentials**: Privileged database connection strings and keys exist only on the backend server and are never exposed to Android or Web clients.
-- [x] **Audit Integrity**: Financial records marked `VERIFIED` cannot be deleted, ensuring accounting compliance.
-- [x] **Safe Logging**: Passwords, tokens, and authorization credentials are redacted from logs.
+All rate limits use `@upstash/ratelimit` sliding-window counters when Upstash REST credentials are configured, keyed by authenticated `user:<id>` for authenticated routes and trusted edge/proxy IP (`getTrustedClientIp`) for unauthenticated routes.
+
+> **Important:** The initial window quotas below are defensive baseline limits selected for a family business workspace (`<= ~100` concurrent members) and are **not production-tuned via load testing**. Adjust via Upstash analytics after rollout.
+
+| Policy | Route Group | Window / Max | Identifier | Failure Behavior (`NODE_ENV=production`) | Rationale |
+|---|---|---|---|---|---|
+| `login` | `POST /api/auth/login` | `15 m` / `15` | Trusted IP | Fail-closed (`503`) | Throttles credential stuffing without blocking shared household NATs |
+| `invitationValidation` | `POST /api/auth/invitations/validate` | `15 m` / `40` | Trusted IP | Fail-closed (`503`) | Stops token probing while allowing copy-paste retries |
+| `registration` | `POST /api/auth/register` | `15 m` / `20` | Trusted IP | Fail-closed (`503`) | Prevents automated account-creation floods |
+| `passwordChange` | `PATCH /api/auth/me/password` | `15 m` / `5` | `user:<id>` | Fail-closed (`503`) | Limits rapid password-guessing / lockout abuse |
+| `profileUpdate` | `PATCH /api/auth/me` | `15 m` / `20` | `user:<id>` | Fail-closed (`503`) | Caps profile spam per member |
+| `invitationAdmin` | `POST /admin/accounts/invitations*` | `15 m` / `30` | `user:<id>` | Fail-closed (`503`) | Protects invitation generation/revocation |
+| `accountStatusAdmin` | `POST /admin/accounts/members/:id/(suspend\|reactivate)` | `15 m` / `30` | `user:<id>` | Fail-closed (`503`) | Protects status toggles & socket disconnections |
+| `accountDeletion` | `DELETE /account-management/members/:id` | `15 m` / `5` | `user:<id>` | Fail-closed (`503`) | Strictly throttles irreversible tombstone deletions |
+| `accountReadAdmin` | `GET /admin/accounts/*` | `1 m` / `120` | `user:<id>` | Fail-closed (`503`) | Protects admin audit/member queries |
+| `businessMutation` | Orders, Customers, Financial, Notes, Notifications (`POST`/`PUT`/`PATCH`/`DELETE`) | `1 m` / `60` | `user:<id>` | Degraded tight local cap (`min(max, 10)`) | Prevents write floods without hard-failing business entry on transient Redis latency |
+
+**Local development without Redis**: When `NODE_ENV !== "production"` and `UPSTASH_REDIS_REST_*` variables are unset, `rateLimitMiddleware.js` falls back to an in-memory sliding-window store (`LocalSlidingWindowStore`) so local development and automated test suites run without external Upstash credentials. In `NODE_ENV === "production"`, missing or unreachable Upstash Redis fails closed (`HTTP 503`) on all security-critical policies.
+
+---
+
+## 5. Testing Socket.IO Locally and on Vercel Preview
+
+1. **Local Verification (already automated)**:
+   - Run `cd backend && npm test` (runs local Socket.IO handshake auth, suspension/deletion rejection, cross-instance `@socket.io/redis-adapter` coordination tests, and rate-limiter fail-closed tests).
+   - Start backend locally (`npm start`) and verify WebSocket-only handshake + `GET /api/health` + `GET /api/health/ready`.
+2. **Vercel Preview Verification (before production rollout)**:
+   - Deploy a non-production Preview build on Vercel linked to a **staging/preview PostgreSQL DB** (never un-migrated Production Supabase) and **Preview Upstash Redis** credentials.
+   - Verify `GET https://<preview-backend>/api/health` (`200`) and `GET https://<preview-backend>/api/health/ready` (`200`).
+   - Open two browser sessions (or Web + Android pointed at Preview) using a disposable test account; verify:
+     - Network tab shows a direct `wss://<preview-backend>/socket.io/?EIO=4&transport=websocket` (`101 Switching Protocols`) with **no** `transport=polling` requests.
+     - Creating a notification/order delivers `notification:new` across sessions.
+     - Suspending the test account triggers `account:suspended` + immediate disconnect across instances and rejects reconnection.
+     - Triggering `POST /api/auth/login` >15 times in 15m returns `429` with `Retry-After` consistently across concurrent Preview requests.

@@ -1,11 +1,19 @@
 const express = require("express");
 const notificationController = require("../controllers/notificationController");
 const { authenticateToken } = require("../middleware/authMiddleware");
+const {
+  createRateLimiter,
+  RATE_LIMIT_POLICIES,
+} = require("../middleware/rateLimitMiddleware");
+
 const router = express.Router();
+const mutationLimiter = createRateLimiter(RATE_LIMIT_POLICIES.businessMutation);
+
 router.use(authenticateToken);
 
 router.post(
   "/",
+  mutationLimiter,
   notificationController.createNotification
 );
 
@@ -26,6 +34,7 @@ router.get(
 );
 router.patch(
   "/read-all",
+  mutationLimiter,
   notificationController.markAllNotificationsAsRead
 );
 router.get(
@@ -34,16 +43,17 @@ router.get(
 );
 router.patch(
   "/:notificationId/read",
+  mutationLimiter,
   notificationController.markNotificationAsRead
 );
 router.get(
   "/recipient/:recipientId/unread-count",
   notificationController.getUnreadNotificationCount
 );
-router.post("/bulk-delete", notificationController.deleteNotifications);
-router.delete("/bulk", notificationController.deleteNotifications);
-router.delete("/all", notificationController.deleteAllNotifications);
-router.delete("/:notificationId", notificationController.deleteNotification);
+router.post("/bulk-delete", mutationLimiter, notificationController.deleteNotifications);
+router.delete("/bulk", mutationLimiter, notificationController.deleteNotifications);
+router.delete("/all", mutationLimiter, notificationController.deleteAllNotifications);
+router.delete("/:notificationId", mutationLimiter, notificationController.deleteNotification);
 
 router.get(
   "/:notificationId",

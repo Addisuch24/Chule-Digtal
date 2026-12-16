@@ -79,11 +79,19 @@ class CustomerIntegrationTest {
         authRepository = AuthRepositoryImpl(apiService, fakeSessionRepository)
         customerRepository = CustomerRepositoryImpl(apiService)
 
-        // Authenticate with a test account so all subsequent calls carry the real JWT
+        // Authenticate with an invited test account (isolated per test class) so all subsequent calls carry the real JWT
         val username = "integ_test_user_${java.util.UUID.randomUUID().toString().take(8)}_${System.currentTimeMillis()}"
-        val reg = authRepository.register("Integ Test", null, "$username@gmail.com", username, "testPass123")
-        assertTrue("Test registration must succeed: ${reg.exceptionOrNull()?.message}", reg.isSuccess)
-        val login = authRepository.login(username, "testPass123")
+        val login = com.chuledigita.mobile.auth.IntegrationAuthHelper.authenticateTestUser(
+            baseUrl = localApiBaseUrl,
+            targetAuthRepo = authRepository,
+            fullName = "Integ Test",
+            phone = null,
+            email = "$username@gmail.com",
+            username = username,
+            password = "ignored",
+            cacheKey = "CustomerIntegrationTest",
+            targetSessionRepo = fakeSessionRepository
+        )
         assertTrue("Test login must succeed: ${login.exceptionOrNull()?.message}", login.isSuccess)
         assertNotNull("Session token must be present", fakeSessionRepository.getCachedToken())
     }

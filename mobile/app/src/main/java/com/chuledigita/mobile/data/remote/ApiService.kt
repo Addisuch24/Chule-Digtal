@@ -19,11 +19,51 @@ interface ApiService {
     @POST("auth/login")
     suspend fun login(@Body request: LoginRequest): Response<LoginResponse>
 
+    @POST("auth/invitations/validate")
+    suspend fun validateInvitation(@Body request: ValidateInvitationRequest): Response<ValidateInvitationResponse>
+
     @POST("auth/register")
     suspend fun register(@Body request: RegisterRequest): Response<RegisterResponse>
 
     @GET("auth/me")
     suspend fun getProfile(): Response<ProfileResponse>
+
+    @PATCH("auth/me")
+    suspend fun updateProfile(@Body request: UpdateProfileRequest): Response<ProfileResponse>
+
+    @PATCH("auth/me/password")
+    suspend fun changePassword(@Body request: ChangePasswordRequest): Response<ChangePasswordResponse>
+
+    // ============================================================
+    // SUPER ADMIN ACCOUNT MANAGEMENT
+    // ============================================================
+
+    @POST("admin/accounts/invitations")
+    suspend fun createInvitation(@Body request: CreateInvitationRequest): Response<CreateInvitationResponse>
+
+    @GET("admin/accounts/invitations")
+    suspend fun getInvitations(): Response<InvitationListResponse>
+
+    @POST("admin/accounts/invitations/{invitationId}/revoke")
+    suspend fun revokeInvitation(@Path("invitationId") invitationId: Long): Response<InvitationActionResponse>
+
+    @GET("admin/accounts/members")
+    suspend fun getMembers(): Response<MemberListResponse>
+
+    @POST("admin/accounts/members/{memberId}/suspend")
+    suspend fun suspendMember(@Path("memberId") memberId: Long): Response<MemberActionResponse>
+
+    @POST("admin/accounts/members/{memberId}/reactivate")
+    suspend fun reactivateMember(@Path("memberId") memberId: Long): Response<MemberActionResponse>
+
+    @DELETE("account-management/members/{memberId}")
+    suspend fun deleteMember(
+        @Path("memberId") memberId: Long,
+        @Header("X-Confirm-Username") confirmUsername: String
+    ): Response<DeleteMemberResponse>
+
+    @GET("admin/accounts/activity")
+    suspend fun getAccountActivity(@Query("limit") limit: Int = 50): Response<AccountAuditListResponse>
 
     // ============================================================
     // CUSTOMERS

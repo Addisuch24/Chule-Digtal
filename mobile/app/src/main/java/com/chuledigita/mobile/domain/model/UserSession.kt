@@ -11,5 +11,9 @@ data class UserSession(
     val email: String? = null,
     val username: String,
     val isActive: Boolean,
-    val token: String
-)
+    val token: String,
+    val accountRole: String = "NORMAL_MEMBER"
+) {
+    val isSuperAdmin: Boolean
+        get() = accountRole == "SUPER_ADMIN"
+}

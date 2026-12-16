@@ -23,17 +23,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.chuledigita.mobile.ui.components.AuthBackgroundWaves
 import com.chuledigita.mobile.ui.components.ChuleTextField
 import com.chuledigita.mobile.ui.theme.*
 
 /**
- * SignUp screen with 5 fields in exact required order:
- * 1. Name
- * 2. Phone (optional)
- * 3. Google Account Email
- * 4. Username
- * 5. Password
+ * SignUp screen preserving the existing 5-field registration form behind
+ * mandatory invitation-link validation.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -43,8 +38,10 @@ fun SignUpScreen(
     viewModel: SignUpViewModel = viewModel(factory = SignUpViewModel.Factory)
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val verifiedInvitation by viewModel.verifiedInvitation.collectAsStateWithLifecycle()
     val isLoading = uiState is SignUpUiState.Loading
 
+    var invitationLink by remember { mutableStateOf("") }
     var fullName by remember { mutableStateOf("") }
     var phone by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
@@ -54,6 +51,12 @@ fun SignUpScreen(
 
     val scrollState = rememberScrollState()
     val focusManager = LocalFocusManager.current
+
+    LaunchedEffect(verifiedInvitation) {
+        verifiedInvitation?.email?.let { invitedEmail ->
+            email = invitedEmail
+        }
+    }
 
     LaunchedEffect(uiState) {
         if (uiState is SignUpUiState.Success) {
@@ -100,7 +103,11 @@ fun SignUpScreen(
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "ንግድዎን በአንድነት ያስተዳድሩ - 5-Field Registration",
+                text = if (verifiedInvitation == null) {
+                    "ንግድዎን በአንድነት ያስተዳድሩ - Invitation Verification"
+                } else {
+                    "ንግድዎን በአንድነት ያስተዳድሩ - 5-Field Registration"
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary,
                 textAlign = TextAlign.Center
@@ -125,112 +132,197 @@ fun SignUpScreen(
                 }
             }
 
-            // Field 1: Name (Required)
-            ChuleTextField(
-                value = fullName,
-                onValueChange = { fullName = it },
-                label = "1. Name",
-                placeholder = "Enter your full name",
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
-                enabled = !isLoading
-            )
+            if (verifiedInvitation == null) {
+                // Step 1: Invitation Link Validation
+                ChuleTextField(
+                    value = invitationLink,
+                    onValueChange = { invitationLink = it },
+                    label = "Invitation Link",
+                    placeholder = "Paste the complete invitation URL from Super Admin",
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = {
+                        focusManager.clearFocus()
+                        viewModel.validateInvitation(invitationLink)
+                    }),
+                    enabled = !isLoading
+                )
 
-            Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
-            // Field 2: Phone (Optional)
-            ChuleTextField(
-                value = phone,
-                onValueChange = { phone = it },
-                label = "2. Phone Number (Optional)",
-                placeholder = "e.g. 0911...",
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
-                keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
-                enabled = !isLoading
-            )
+                Text(
+                    text = "Only invited family members can create an account. Paste the link shared by the Super Admin to continue.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                    modifier = Modifier.fillMaxWidth()
+                )
 
-            Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(24.dp))
 
-            // Field 3: Google Account Email (Required)
-            ChuleTextField(
-                value = email,
-                onValueChange = { email = it },
-                label = "3. Google Account Email",
-                placeholder = "example@gmail.com",
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
-                keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
-                enabled = !isLoading
-            )
+                Button(
+                    onClick = {
+                        focusManager.clearFocus()
+                        viewModel.validateInvitation(invitationLink)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = EmeraldGreen,
+                        contentColor = Color.White
+                    ),
+                    enabled = !isLoading
+                ) {
+                    if (isLoading) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text(
+                            text = "Continue",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            } else {
+                // Verified Invitation Banner
+                Surface(
+                    color = LightMint,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, EmeraldGreen.copy(alpha = 0.3f)),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Invitation Verified",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = EmeraldGreen
+                            )
+                            Text(
+                                text = verifiedInvitation?.maskedEmail ?: email,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = BrandNavy
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                email = ""
+                                viewModel.clearVerifiedInvitation()
+                            },
+                            enabled = !isLoading
+                        ) {
+                            Text("Change Link", color = BrandNavy, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
 
-            Spacer(modifier = Modifier.height(16.dp))
+                // Step 2: Existing 5-Field Registration Form (with locked invited email)
+                ChuleTextField(
+                    value = fullName,
+                    onValueChange = { fullName = it },
+                    label = "1. Name",
+                    placeholder = "Enter your full name",
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                    enabled = !isLoading
+                )
 
-            // Field 4: Username (Required & Unique)
-            ChuleTextField(
-                value = username,
-                onValueChange = { username = it },
-                label = "4. Username",
-                placeholder = "Choose a unique username",
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
-                enabled = !isLoading
-            )
+                Spacer(modifier = Modifier.height(16.dp))
 
-            Spacer(modifier = Modifier.height(16.dp))
+                ChuleTextField(
+                    value = phone,
+                    onValueChange = { phone = it },
+                    label = "2. Phone Number (Optional)",
+                    placeholder = "e.g. 0911...",
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                    enabled = !isLoading
+                )
 
-            // Field 5: Password (Required)
-            ChuleTextField(
-                value = password,
-                onValueChange = { password = it },
-                label = "5. Password",
-                placeholder = "At least 4 characters",
-                isPassword = true,
-                isPasswordVisible = isPasswordVisible,
-                onVisibilityToggle = { isPasswordVisible = !isPasswordVisible },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = {
-                    focusManager.clearFocus()
-                    viewModel.register(
-                        fullName = fullName,
-                        phone = phone,
-                        email = email,
-                        username = username,
-                        password = password
-                    )
-                }),
-                enabled = !isLoading
-            )
+                Spacer(modifier = Modifier.height(16.dp))
 
-            Spacer(modifier = Modifier.height(32.dp))
+                ChuleTextField(
+                    value = email,
+                    onValueChange = { /* Bound to verified invitation */ },
+                    label = "3. Google Account Email (Locked to Invitation)",
+                    placeholder = "example@gmail.com",
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
+                    enabled = false
+                )
 
-            Button(
-                onClick = { 
-                    focusManager.clearFocus()
-                    viewModel.register(
-                        fullName = fullName,
-                        phone = phone,
-                        email = email,
-                        username = username,
-                        password = password
-                    )
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = EmeraldGreen,
-                    contentColor = Color.White
-                ),
-                enabled = !isLoading
-            ) {
-                if (isLoading) {
-                    CircularProgressIndicator(color = Color.White, modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                } else {
-                    Text(
-                        text = "Register Account",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
+                Spacer(modifier = Modifier.height(16.dp))
+
+                ChuleTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = "4. Username",
+                    placeholder = "Choose a unique username",
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                    enabled = !isLoading
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                ChuleTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = "5. Password",
+                    placeholder = "At least 4 characters",
+                    isPassword = true,
+                    isPasswordVisible = isPasswordVisible,
+                    onVisibilityToggle = { isPasswordVisible = !isPasswordVisible },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = {
+                        focusManager.clearFocus()
+                        viewModel.register(
+                            fullName = fullName,
+                            phone = phone,
+                            email = email,
+                            username = username,
+                            password = password
+                        )
+                    }),
+                    enabled = !isLoading
+                )
+
+                Spacer(modifier = Modifier.height(32.dp))
+
+                Button(
+                    onClick = {
+                        focusManager.clearFocus()
+                        viewModel.register(
+                            fullName = fullName,
+                            phone = phone,
+                            email = email,
+                            username = username,
+                            password = password
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = EmeraldGreen,
+                        contentColor = Color.White
+                    ),
+                    enabled = !isLoading
+                ) {
+                    if (isLoading) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text(
+                            text = "Register Account",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
 

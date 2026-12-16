@@ -113,11 +113,19 @@ class EndToEndAuditIntegrationTest {
         orderRepoA = OrderRepositoryImpl(apiServiceA)
         financialRepoA = FinancialRepositoryImpl(apiServiceA)
 
-        val userA = "audit_user_a_${UUID.randomUUID().toString().take(6)}"
-        val regA = authRepoA.register("Audit User A", "0911998877", "$userA@gmail.com", userA, "pass1234")
-        assertTrue("Session A registration must succeed", regA.isSuccess)
-        val loginA = authRepoA.login(userA, "pass1234")
-        assertTrue("Session A login must succeed", loginA.isSuccess)
+        val userA = "audit_user_a_${UUID.randomUUID().toString().take(6)}_${System.currentTimeMillis()}"
+        val loginA = com.chuledigita.mobile.auth.IntegrationAuthHelper.authenticateTestUser(
+            baseUrl = apiBaseUrl,
+            targetAuthRepo = authRepoA,
+            fullName = "Audit User A",
+            phone = "0911998877",
+            email = "$userA@gmail.com",
+            username = userA,
+            password = "ignored",
+            cacheKey = "EndToEndAuditIntegrationTest_A",
+            targetSessionRepo = sessionRepoA
+        )
+        assertTrue("Session A login must succeed: ${loginA.exceptionOrNull()?.message}", loginA.isSuccess)
 
         // --- Initialize Session B ---
         sessionRepoB = TestSessionRepository()
@@ -137,11 +145,19 @@ class EndToEndAuditIntegrationTest {
         orderRepoB = OrderRepositoryImpl(apiServiceB)
         financialRepoB = FinancialRepositoryImpl(apiServiceB)
 
-        val userB = "audit_user_b_${UUID.randomUUID().toString().take(6)}"
-        val regB = authRepoB.register("Audit User B", "0922887766", "$userB@gmail.com", userB, "pass1234")
-        assertTrue("Session B registration must succeed", regB.isSuccess)
-        val loginB = authRepoB.login(userB, "pass1234")
-        assertTrue("Session B login must succeed", loginB.isSuccess)
+        val userB = "audit_user_b_${UUID.randomUUID().toString().take(6)}_${System.currentTimeMillis()}"
+        val loginB = com.chuledigita.mobile.auth.IntegrationAuthHelper.authenticateTestUser(
+            baseUrl = apiBaseUrl,
+            targetAuthRepo = authRepoB,
+            fullName = "Audit User B",
+            phone = "0922887766",
+            email = "$userB@gmail.com",
+            username = userB,
+            password = "ignored",
+            cacheKey = "EndToEndAuditIntegrationTest_B",
+            targetSessionRepo = sessionRepoB
+        )
+        assertTrue("Session B login must succeed: ${loginB.exceptionOrNull()?.message}", loginB.isSuccess)
 
         socketManagerB = SocketManager(apiBaseUrl)
         notificationRepoB = NotificationRepositoryImpl(apiServiceB, socketManagerB, sessionRepoB)

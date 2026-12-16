@@ -62,9 +62,14 @@ class AuthInterceptor(private val sessionRepository: SessionRepository) : Interc
 
             logDebug("NetworkDiagnostic", "[HTTP ${response.code}] ${originalRequest.method} ${originalRequest.url.encodedPath} (${duration}ms)")
 
-            // If an authenticated request (not auth login/register) returns 401 Unauthorized,
-            // the session token has expired or is invalid.
-            if (response.code == 401 && !originalRequest.url.encodedPath.contains("auth/")) {
+            // If an authenticated request (excluding public login/register/validation) returns 401,
+            // the session token has expired, been revoked, or the account was suspended.
+            val path = originalRequest.url.encodedPath
+            val isPublicAuthPath =
+                path.endsWith("/auth/login") ||
+                path.endsWith("/auth/register") ||
+                path.endsWith("/auth/invitations/validate")
+            if (response.code == 401 && !isPublicAuthPath) {
                 sessionRepository.clearSessionSync()
             }
 

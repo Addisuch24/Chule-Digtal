@@ -58,7 +58,7 @@ class NotificationRepositoryImpl(
         scope.launch {
             sessionRepository.userSessionFlow.collectLatest { session ->
                 if (session != null) {
-                    socketManager.connect(session.token)
+                    socketManager.connect(session.token) { sessionRepository.getCachedToken() }
                     refreshNotificationsInternal(isRecovery = false)
                 } else {
                     socketManager.disconnect()

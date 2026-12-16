@@ -45,8 +45,17 @@ function Dashboard() {
     connectSocket();
     loadDashboard(false);
 
+    let hasConnectedBefore = false;
+
     function handleDashboardRefresh() {
       loadDashboard(false);
+    }
+
+    function handleSocketConnect() {
+      if (hasConnectedBefore) {
+        loadDashboard(false);
+      }
+      hasConnectedBefore = true;
     }
 
     function handleVisibilityChange() {
@@ -55,6 +64,7 @@ function Dashboard() {
       }
     }
 
+    socket.on("connect", handleSocketConnect);
     socket.on("dashboard:refresh", handleDashboardRefresh);
     socket.on("customer:deleted", handleDashboardRefresh);
     socket.on("customer:created", handleDashboardRefresh);
@@ -65,6 +75,7 @@ function Dashboard() {
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
+      socket.off("connect", handleSocketConnect);
       socket.off("dashboard:refresh", handleDashboardRefresh);
       socket.off("customer:deleted", handleDashboardRefresh);
       socket.off("customer:created", handleDashboardRefresh);

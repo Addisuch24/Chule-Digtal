@@ -13,15 +13,18 @@ import OrderDetails from "./pages/OrderDetails";
 import Finance from "./pages/Finance";
 import Notifications from "./pages/Notifications";
 import Profile from "./pages/Profile";
+import AccountManagement from "./pages/AccountManagement";
 
 import MainLayout from "./layouts/MainLayout";
 import ProtectedRoute from "./components/ProtectedRoute";
+import SuperAdminRoute from "./components/SuperAdminRoute";
 
 function App() {
   return (
     <BrowserRouter>
       <Routes>
-        <Route path="/login" element={<Login />} />
+        <Route path="/login" element={<Login initialMode="login" />} />
+        <Route path="/register" element={<Login initialMode="register" />} />
 
         <Route element={<ProtectedRoute />}>
           <Route element={<MainLayout />}>
@@ -64,10 +67,17 @@ function App() {
               path="/profile"
               element={<Profile />}
             />
+
+            <Route element={<SuperAdminRoute />}>
+              <Route
+                path="/accounts"
+                element={<AccountManagement />}
+              />
+            </Route>
           </Route>
         </Route>
 
-        <Route path="*" element={<Login />} />
+        <Route path="*" element={<Login initialMode="login" />} />
       </Routes>
     </BrowserRouter>
   );

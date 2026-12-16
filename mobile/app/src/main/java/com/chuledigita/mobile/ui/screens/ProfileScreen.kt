@@ -23,6 +23,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import com.chuledigita.mobile.domain.model.UserSession
+import com.chuledigita.mobile.ui.components.ChuleTextField
 import com.chuledigita.mobile.ui.components.MainScaffold
 import com.chuledigita.mobile.ui.components.ProfileHeaderWave
 import com.chuledigita.mobile.ui.navigation.Screen
@@ -35,6 +36,8 @@ fun ProfileScreen(
     viewModel: ProfileViewModel = viewModel(factory = ProfileViewModel.Factory)
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val actionStatus by viewModel.actionStatus.collectAsStateWithLifecycle()
+    val isSaving by viewModel.isSaving.collectAsStateWithLifecycle()
 
     MainScaffold(
         navController = navController,
@@ -74,6 +77,13 @@ fun ProfileScreen(
                     val session = (uiState as ProfileUiState.Success).userSession
                     ProfileContent(
                         session = session,
+                        actionStatus = actionStatus,
+                        isSaving = isSaving,
+                        onUpdateProfile = { name, phone -> viewModel.updateProfile(name, phone) },
+                        onChangePassword = { curr, newPass, conf ->
+                            viewModel.changePassword(curr, newPass, conf)
+                        },
+                        onClearActionStatus = { viewModel.clearActionStatus() },
                         navController = navController,
                         onLogout = { viewModel.logout(onLogout) }
                     )
@@ -86,10 +96,31 @@ fun ProfileScreen(
 @Composable
 private fun ProfileContent(
     session: UserSession,
+    actionStatus: Pair<Boolean, String>?,
+    isSaving: Boolean,
+    onUpdateProfile: (String, String?) -> Unit,
+    onChangePassword: (String, String, String) -> Unit,
+    onClearActionStatus: () -> Unit,
     navController: NavHostController,
     onLogout: () -> Unit
 ) {
     var showAccountDetails by remember { mutableStateOf(false) }
+    var showSecuritySection by remember { mutableStateOf(false) }
+
+    var editFullName by remember(session.fullName) { mutableStateOf(session.fullName) }
+    var editPhone by remember(session.phone) { mutableStateOf(session.phone) }
+
+    var currentPassword by remember { mutableStateOf("") }
+    var newPassword by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+
+    LaunchedEffect(actionStatus) {
+        if (actionStatus?.first == true && actionStatus.second.contains("Password", ignoreCase = true)) {
+            currentPassword = ""
+            newPassword = ""
+            confirmPassword = ""
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -115,7 +146,6 @@ private fun ProfileContent(
                         .align(Alignment.BottomCenter),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    // Portrait Avatar with white border
                     Surface(
                         modifier = Modifier.size(92.dp),
                         shape = CircleShape,
@@ -150,14 +180,13 @@ private fun ProfileContent(
                     Spacer(modifier = Modifier.height(2.dp))
 
                     Text(
-                        text = "Family Member • @${session.username}",
+                        text = "${if (session.isSuperAdmin) "Super Admin" else "Family Member"} • @${session.username}",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
 
                     Spacer(modifier = Modifier.height(6.dp))
 
-                    // Online Pill Status
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = LightMint,
@@ -185,7 +214,41 @@ private fun ProfileContent(
             }
         }
 
-        // Action Options List (Matching reference board)
+        if (actionStatus != null) {
+            item {
+                val (isSuccess, msg) = actionStatus
+                Surface(
+                    color = if (isSuccess) LightMint else ErrorColor.copy(alpha = 0.1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isSuccess) EmeraldGreen.copy(alpha = 0.3f) else ErrorColor.copy(alpha = 0.3f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = msg,
+                            color = if (isSuccess) EmeraldGreen else ErrorColor,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onClearActionStatus) {
+                            Text("OK", color = BrandNavy)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Action Options List
         item {
             Column(
                 modifier = Modifier
@@ -193,6 +256,15 @@ private fun ProfileContent(
                     .padding(horizontal = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (session.isSuperAdmin) {
+                    ProfileOptionCard(
+                        title = "Account Management",
+                        subtitle = "Invite members, manage invitations & account status",
+                        icon = Icons.Outlined.AdminPanelSettings,
+                        onClick = { navController.navigate(Screen.AccountManagement.route) }
+                    )
+                }
+
                 ProfileOptionCard(
                     title = "Account Information",
                     subtitle = "View and update your details",
@@ -219,16 +291,20 @@ private fun ProfileContent(
                                 color = BrandNavy
                             )
 
-                            ProfileInfoItem(
-                                label = "Name / ስም",
-                                value = session.fullName,
-                                icon = Icons.Outlined.Person
+                            ChuleTextField(
+                                value = editFullName,
+                                onValueChange = { editFullName = it },
+                                label = "Full Name / ስም",
+                                placeholder = "Enter your full name",
+                                enabled = !isSaving
                             )
 
-                            ProfileInfoItem(
-                                label = "Phone / ስልክ",
-                                value = session.phone.ifBlank { "Not provided (አልተገለጸም)" },
-                                icon = Icons.Outlined.Phone
+                            ChuleTextField(
+                                value = editPhone,
+                                onValueChange = { editPhone = it },
+                                label = "Phone / ስልክ (Optional)",
+                                placeholder = "e.g. 0911...",
+                                enabled = !isSaving
                             )
 
                             ProfileInfoItem(
@@ -244,10 +320,26 @@ private fun ProfileContent(
                             )
 
                             ProfileInfoItem(
-                                label = "Status / ሁኔታ",
-                                value = if (session.isActive) "ንቁ አባል (Active Member)" else "Inactive",
-                                icon = Icons.Outlined.CheckCircle
+                                label = "Account Role",
+                                value = session.accountRole,
+                                icon = Icons.Outlined.VerifiedUser
                             )
+
+                            Button(
+                                onClick = { onUpdateProfile(editFullName, editPhone) },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = EmeraldGreen,
+                                    contentColor = Color.White
+                                ),
+                                enabled = !isSaving
+                            ) {
+                                Text(
+                                    text = if (isSaving) "Saving..." else "Save Profile Changes",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }
@@ -256,8 +348,75 @@ private fun ProfileContent(
                     title = "Security",
                     subtitle = "Change password and manage security",
                     icon = Icons.Outlined.Shield,
-                    onClick = { showAccountDetails = true }
+                    onClick = { showSecuritySection = !showSecuritySection }
                 )
+
+                AnimatedVisibility(visible = showSecuritySection) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = PureWhiteSurface,
+                        border = BorderStroke(1.dp, BorderDivider),
+                        shadowElevation = 1.dp
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Change Password",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = BrandNavy
+                            )
+
+                            ChuleTextField(
+                                value = currentPassword,
+                                onValueChange = { currentPassword = it },
+                                label = "Current Password",
+                                placeholder = "Enter current password",
+                                isPassword = true,
+                                enabled = !isSaving
+                            )
+
+                            ChuleTextField(
+                                value = newPassword,
+                                onValueChange = { newPassword = it },
+                                label = "New Password",
+                                placeholder = "At least 4 characters",
+                                isPassword = true,
+                                enabled = !isSaving
+                            )
+
+                            ChuleTextField(
+                                value = confirmPassword,
+                                onValueChange = { confirmPassword = it },
+                                label = "Confirm New Password",
+                                placeholder = "Re-enter new password",
+                                isPassword = true,
+                                enabled = !isSaving
+                            )
+
+                            Button(
+                                onClick = {
+                                    onChangePassword(currentPassword, newPassword, confirmPassword)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = BrandNavy,
+                                    contentColor = Color.White
+                                ),
+                                enabled = !isSaving
+                            ) {
+                                Text(
+                                    text = if (isSaving) "Updating..." else "Update Password",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
 
                 ProfileOptionCard(
                     title = "Preferences",
@@ -275,7 +434,7 @@ private fun ProfileContent(
             }
         }
 
-        // Red Outlined Logout Button (Matching reference board)
+        // Red Outlined Logout Button
         item {
             Box(
                 modifier = Modifier
@@ -392,4 +551,3 @@ private fun ProfileInfoItem(label: String, value: String, icon: ImageVector) {
         }
     }
 }
-

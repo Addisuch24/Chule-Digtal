@@ -67,8 +67,31 @@ test("Supabase PostgreSQL Migration Verification Suite", async (t) => {
   await t.test("1. Database connectivity & version check (SELECT current_database(), version())", async () => {
     const res = await pool.query("SELECT current_database(), version()");
     assert.ok(res.rows.length === 1);
-    assert.strictEqual(res.rows[0].current_database, "postgres");
-    assert.ok(res.rows[0].version.includes("PostgreSQL 17"), `Expected PostgreSQL 17, got: ${res.rows[0].version}`);
+
+    const dbUrl = process.env.SUPABASE_DB_URL || process.env.DATABASE_URL || "";
+    const host = process.env.PGHOST || process.env.DB_HOST || "";
+    const isSupabaseConfigured =
+      Boolean(process.env.SUPABASE_DB_URL) ||
+      dbUrl.includes("supabase.co") ||
+      dbUrl.includes("pooler.supabase.com") ||
+      host.includes("supabase.co") ||
+      host.includes("pooler.supabase.com");
+
+    if (isSupabaseConfigured) {
+      assert.strictEqual(res.rows[0].current_database, "postgres");
+      assert.ok(
+        res.rows[0].version.includes("PostgreSQL 17"),
+        `Expected PostgreSQL 17 on Supabase, got: ${res.rows[0].version}`
+      );
+    } else {
+      const expectedLocalDb =
+        process.env.PGDATABASE || process.env.DB_NAME || "chule_digital_local";
+      assert.strictEqual(res.rows[0].current_database, expectedLocalDb);
+      assert.ok(
+        res.rows[0].version.includes("PostgreSQL 18"),
+        `Expected PostgreSQL 18 locally, got: ${res.rows[0].version}`
+      );
+    }
   });
 
   await t.test("2. Read-only queries across migrated business tables", async () => {
@@ -109,14 +132,14 @@ test("Supabase PostgreSQL Migration Verification Suite", async (t) => {
     assert.strictEqual(badLoginRes.status, 401);
     assert.strictEqual(badLoginRes.body.success, false);
 
-    // 3c. Duplicate registration returns 409 conflict
+    // 3c. Public registration without a valid invitation is rejected (400)
     const dupRes = await apiRequest("/auth/register", "POST", {
       fullName: "Duplicate User",
       email: "dup_tester@example.com",
       username: testUsername,
       password: "AnyPassword123!",
     });
-    assert.strictEqual(dupRes.status, 409);
+    assert.strictEqual(dupRes.status, 400);
     assert.strictEqual(dupRes.body.success, false);
 
     // 3d. Profile retrieval with valid token

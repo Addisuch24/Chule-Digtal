@@ -6,6 +6,7 @@ import com.chuledigita.mobile.data.remote.ApiConfig
 import com.chuledigita.mobile.data.remote.ApiService
 import com.chuledigita.mobile.data.remote.RetrofitClient
 import com.chuledigita.mobile.data.remote.SocketManager
+import com.chuledigita.mobile.data.repository.AccountManagementRepositoryImpl
 import com.chuledigita.mobile.data.repository.ApiRepository
 import com.chuledigita.mobile.data.repository.ApiRepositoryImpl
 import com.chuledigita.mobile.data.repository.AuthRepositoryImpl
@@ -15,6 +16,7 @@ import com.chuledigita.mobile.data.repository.NoteRepositoryImpl
 import com.chuledigita.mobile.data.repository.NotificationRepositoryImpl
 import com.chuledigita.mobile.data.repository.OrderRepositoryImpl
 import com.chuledigita.mobile.data.repository.SessionRepositoryImpl
+import com.chuledigita.mobile.domain.repository.AccountManagementRepository
 import com.chuledigita.mobile.domain.repository.AuthRepository
 import com.chuledigita.mobile.domain.repository.CustomerRepository
 import com.chuledigita.mobile.domain.repository.FinancialRepository
@@ -30,6 +32,7 @@ interface AppContainer {
     val tokenStorage: TokenStorage
     val sessionRepository: SessionRepository
     val authRepository: AuthRepository
+    val accountManagementRepository: AccountManagementRepository
     val apiService: ApiService
     val apiRepository: ApiRepository
     val customerRepository: CustomerRepository
@@ -65,6 +68,10 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
 
     override val authRepository: AuthRepository by lazy {
         AuthRepositoryImpl(apiService, sessionRepository)
+    }
+
+    override val accountManagementRepository: AccountManagementRepository by lazy {
+        AccountManagementRepositoryImpl(apiService)
     }
 
     override val apiRepository: ApiRepository by lazy {
