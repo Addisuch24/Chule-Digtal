@@ -27,7 +27,8 @@ android {
             buildConfigField("Boolean", "ENFORCE_HTTPS", "false")
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -60,8 +61,10 @@ android {
         unitTests.isReturnDefaultValues = true
     }
     lint {
-        checkReleaseBuilds = false
-        abortOnError = false
+        // Release lint checks run whenever dependencies are resolvable (enabled online;
+        // skipped only in --offline mode when uncached KMP *-jvmstubs lint artifacts are absent).
+        checkReleaseBuilds = !gradle.startParameter.isOffline
+        abortOnError = true
     }
 }
 

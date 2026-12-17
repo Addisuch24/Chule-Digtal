@@ -4,11 +4,52 @@ const { createAdapter } = require("@socket.io/redis-adapter");
 const { getJwtSecret } = require("../config/env");
 const authModel = require("../models/authModel");
 
+const MAX_RECONNECT_ATTEMPTS = 6;
+const BASE_RECONNECT_DELAY_MS = 200;
+const MAX_RECONNECT_DELAY_MS = 5000;
+
 let io = null;
 let pubClient = null;
 let subClient = null;
+const activeClientPairs = new Map();
 let adapterReadyPromise = null;
-let adapterMode = "local";
+let adapterMode = "uninitialized";
+let adapterError = null;
+let pubReady = false;
+let subReady = false;
+let hasConnectedOnce = false;
+let lifecycleGeneration = 0;
+
+function sanitizeRedisError(err) {
+  const raw = err?.message ? String(err.message) : "Redis connection failed";
+  return raw.replace(/rediss?:\/\/[^\s]+/gi, "[REDACTED_REDIS_URL]");
+}
+
+/**
+ * Bounded exponential backoff with jitter.
+ * Fails promptly on initial connection attempt (before the adapter has connected),
+ * and caps transient reconnect retries once an established session disconnects.
+ */
+function createBoundedRetryStrategy(
+  isEstablishedFn,
+  maxAttempts = MAX_RECONNECT_ATTEMPTS,
+  randomFn = Math.random
+) {
+  return function retryStrategy(times) {
+    if (!isEstablishedFn()) {
+      return null;
+    }
+    if (times > maxAttempts) {
+      return null;
+    }
+    const exponential = Math.min(
+      BASE_RECONNECT_DELAY_MS * Math.pow(2, times - 1),
+      MAX_RECONNECT_DELAY_MS
+    );
+    const jitter = Math.floor(randomFn() * Math.min(250, exponential * 0.25));
+    return exponential + jitter;
+  };
+}
 
 function getSocketRedisUrl(env = process.env) {
   const url = (
@@ -20,63 +61,290 @@ function getSocketRedisUrl(env = process.env) {
   return url || null;
 }
 
+function validateRedisUrl(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch (_err) {
+    throw new Error("Invalid Redis URL format.");
+  }
+
+  if (parsed.protocol !== "redis:" && parsed.protocol !== "rediss:") {
+    throw new Error(`Unsupported Redis URL protocol: ${parsed.protocol}`);
+  }
+
+  if (!parsed.hostname) {
+    throw new Error("Redis URL is missing a hostname.");
+  }
+}
+
 function getSocketAdapterMode() {
   return adapterMode;
+}
+
+/**
+ * Returns explicit Socket.IO / Redis coordination readiness without secrets.
+ * In production, readiness is true ONLY when both Pub/Sub Redis clients are healthy.
+ */
+function getSocketReadiness(env = process.env) {
+  const isProduction = env.NODE_ENV === "production";
+  const distributed = adapterMode === "redis" && pubReady && subReady;
+  const ready = isProduction
+    ? distributed
+    : distributed || adapterMode === "local";
+
+  return {
+    status: ready ? (distributed ? "ready" : "local") : adapterMode,
+    mode: adapterMode,
+    distributed,
+    pubReady,
+    subReady,
+    required: isProduction,
+    ready,
+    error: adapterError,
+  };
 }
 
 function initializeSocket(socketIo) {
   io = socketIo;
 }
 
-async function initRedisAdapter(socketIo, { redisUrl, clients } = {}) {
+async function cleanupRedisClients(clients) {
+  for (const client of clients) {
+    if (!client) continue;
+    try {
+      if (typeof client.removeAllListeners === "function") {
+        client.removeAllListeners();
+      }
+      if (typeof client.disconnect === "function") {
+        client.disconnect();
+      } else if (typeof client.quit === "function") {
+        await client.quit();
+      }
+    } catch (_err) {
+      // Ignore cleanup failures
+    }
+  }
+}
+
+function attachClientLifecycle(nextPubClient, nextSubClient, generation) {
+  const updateClientState = (role, isHealthy, reason = null) => {
+    if (generation !== lifecycleGeneration) {
+      return;
+    }
+
+    if (role === "pub") {
+      pubReady = isHealthy;
+    } else {
+      subReady = isHealthy;
+    }
+
+    if (pubReady && subReady) {
+      hasConnectedOnce = true;
+      adapterMode = "redis";
+      adapterError = null;
+      return;
+    }
+
+    if (adapterMode !== "failed") {
+      adapterMode = "reconnecting";
+      adapterError = reason || "Redis Pub/Sub connection interrupted; reconnecting";
+    }
+  };
+
+  const handleTerminalDisconnect = async (role, reason) => {
+    if (generation !== lifecycleGeneration) {
+      return;
+    }
+
+    lifecycleGeneration += 1;
+    pubReady = false;
+    subReady = false;
+    adapterMode = "failed";
+    adapterError = reason || `Redis ${role} connection exhausted reconnect retries`;
+
+    const oldPub = pubClient;
+    const oldSub = subClient;
+    pubClient = null;
+    subClient = null;
+    for (const [keyIo, pair] of activeClientPairs.entries()) {
+      if (pair.pubClient === oldPub || pair.subClient === oldSub) {
+        activeClientPairs.delete(keyIo);
+      }
+    }
+    await cleanupRedisClients([oldSub, oldPub]);
+  };
+
+  const bindClient = (client, role) => {
+    if (!client || typeof client.on !== "function") {
+      return;
+    }
+
+    client.on("error", (err) => {
+      if (generation !== lifecycleGeneration) return;
+      console.warn(`[SOCKET REDIS ${role.toUpperCase()} ERROR]`, sanitizeRedisError(err));
+    });
+
+    client.on("ready", () => {
+      updateClientState(role, true);
+    });
+
+    client.on("reconnecting", () => {
+      updateClientState(role, false, "Redis Pub/Sub connection interrupted; reconnecting");
+    });
+
+    client.on("close", () => {
+      updateClientState(role, false, "Redis Pub/Sub connection closed; awaiting reconnect");
+    });
+
+    client.on("end", () => {
+      handleTerminalDisconnect(
+        role,
+        `Redis ${role} client closed after exhausting reconnect retries`
+      ).catch(() => {});
+    });
+  };
+
+  bindClient(nextPubClient, "pub");
+  bindClient(nextSubClient, "sub");
+}
+
+async function initRedisAdapter(socketIo, { redisUrl, clients, maxReconnectAttempts } = {}) {
   const targetIo = socketIo || io;
   if (!targetIo) {
     adapterMode = "uninitialized";
+    adapterError = "Socket.IO server is not initialized";
+    pubReady = false;
+    subReady = false;
+    hasConnectedOnce = false;
     return false;
   }
+
+  // Clean up any existing clients attached to this targetIo (or any prior internal IoRedis sockets)
+  lifecycleGeneration += 1;
+  const activeGeneration = lifecycleGeneration;
+  const toCleanup = [];
+  const sameIoPair = activeClientPairs.get(targetIo);
+  if (sameIoPair) {
+    activeClientPairs.delete(targetIo);
+    toCleanup.push(sameIoPair.subClient, sameIoPair.pubClient);
+  }
+  for (const [otherIo, pair] of activeClientPairs.entries()) {
+    if (!pair.isInjected) {
+      activeClientPairs.delete(otherIo);
+      toCleanup.push(pair.subClient, pair.pubClient);
+    }
+  }
+  subClient = null;
+  pubClient = null;
+  pubReady = false;
+  subReady = false;
+  hasConnectedOnce = false;
+  await cleanupRedisClients(toCleanup);
+
+  adapterMode = "initializing";
+  adapterError = null;
 
   if (clients && clients.pubClient && clients.subClient) {
     pubClient = clients.pubClient;
     subClient = clients.subClient;
+    activeClientPairs.set(targetIo, { pubClient, subClient, isInjected: true });
+    attachClientLifecycle(pubClient, subClient, activeGeneration);
+    if (typeof pubClient.connect === "function" && pubClient.status !== "ready") {
+      await pubClient.connect();
+    }
+    if (typeof subClient.connect === "function" && subClient.status !== "ready") {
+      await subClient.connect();
+    }
     targetIo.adapter(createAdapter(pubClient, subClient, { key: "chule-sio" }));
+    pubReady = true;
+    subReady = true;
+    hasConnectedOnce = true;
     adapterMode = "redis";
+    adapterError = null;
     return true;
   }
 
-  const url = redisUrl !== undefined ? redisUrl : getSocketRedisUrl();
+  const rawUrl = redisUrl !== undefined ? redisUrl : getSocketRedisUrl();
+  const url = typeof rawUrl === "string" ? rawUrl.trim() : rawUrl;
   if (!url) {
-    adapterMode = "local";
+    if (process.env.NODE_ENV === "production") {
+      adapterMode = "unconfigured";
+      adapterError = "UPSTASH_REDIS_URL is not configured in production";
+    } else {
+      adapterMode = "local";
+      adapterError = null;
+    }
     return false;
   }
 
+  validateRedisUrl(url);
+
   const usesTls = url.startsWith("rediss://");
+  const retryStrategy = createBoundedRetryStrategy(
+    () => hasConnectedOnce && lifecycleGeneration === activeGeneration,
+    maxReconnectAttempts
+  );
+
   const baseOptions = {
-    maxRetriesPerRequest: null,
+    maxRetriesPerRequest: 1,
+    connectTimeout: 3000,
+    retryStrategy,
     enableReadyCheck: false,
     lazyConnect: true,
     ...(usesTls ? { tls: { rejectUnauthorized: true } } : {}),
   };
 
-  pubClient = new IoRedis(url, baseOptions);
-  subClient = pubClient.duplicate();
+  const nextPubClient = new IoRedis(url, baseOptions);
+  const nextSubClient = nextPubClient.duplicate();
 
-  pubClient.on("error", (err) => {
-    console.warn("[SOCKET REDIS PUB ERROR]", err.message);
+  nextPubClient.on("error", (err) => {
+    if (activeGeneration !== lifecycleGeneration) return;
+    console.warn("[SOCKET REDIS PUB ERROR]", sanitizeRedisError(err));
   });
-  subClient.on("error", (err) => {
-    console.warn("[SOCKET REDIS SUB ERROR]", err.message);
+  nextSubClient.on("error", (err) => {
+    if (activeGeneration !== lifecycleGeneration) return;
+    console.warn("[SOCKET REDIS SUB ERROR]", sanitizeRedisError(err));
   });
 
-  await Promise.all([pubClient.connect(), subClient.connect()]);
-  targetIo.adapter(createAdapter(pubClient, subClient, { key: "chule-sio" }));
-  adapterMode = "redis";
-  return true;
+  try {
+    await Promise.all([nextPubClient.connect(), nextSubClient.connect()]);
+    if (activeGeneration !== lifecycleGeneration) {
+      await cleanupRedisClients([nextSubClient, nextPubClient]);
+      return false;
+    }
+
+    pubClient = nextPubClient;
+    subClient = nextSubClient;
+    activeClientPairs.set(targetIo, { pubClient, subClient, isInjected: false });
+    attachClientLifecycle(pubClient, subClient, activeGeneration);
+    targetIo.adapter(createAdapter(pubClient, subClient, { key: "chule-sio" }));
+    pubReady = true;
+    subReady = true;
+    hasConnectedOnce = true;
+    adapterMode = "redis";
+    adapterError = null;
+    return true;
+  } catch (err) {
+    await cleanupRedisClients([nextSubClient, nextPubClient]);
+    pubClient = null;
+    subClient = null;
+    pubReady = false;
+    subReady = false;
+    hasConnectedOnce = false;
+    throw err;
+  }
 }
 
 function setupSocketAdapter(socketIo, options = {}) {
   adapterReadyPromise = initRedisAdapter(socketIo, options).catch((err) => {
-    console.error("[SOCKET SERVICE] Redis adapter initialization failed:", err.message);
-    adapterMode = "local-fallback";
+    const safeMsg = sanitizeRedisError(err);
+    console.error("[SOCKET SERVICE] Redis adapter initialization failed:", safeMsg);
+    pubReady = false;
+    subReady = false;
+    hasConnectedOnce = false;
+    adapterMode = "failed";
+    adapterError = safeMsg;
     return false;
   });
   return adapterReadyPromise;
@@ -92,28 +360,25 @@ async function ensureAdapterReady() {
 }
 
 async function closeSocketAdapter() {
+  lifecycleGeneration += 1;
   adapterReadyPromise = null;
-  adapterMode = "local";
+  adapterMode = "uninitialized";
+  adapterError = null;
+  pubReady = false;
+  subReady = false;
+  hasConnectedOnce = false;
 
-  const clientsToClose = [subClient, pubClient].filter(Boolean);
+  const clientsToClose = [];
+  for (const pair of activeClientPairs.values()) {
+    clientsToClose.push(pair.subClient, pair.pubClient);
+  }
+  activeClientPairs.clear();
+  if (subClient) clientsToClose.push(subClient);
+  if (pubClient) clientsToClose.push(pubClient);
   subClient = null;
   pubClient = null;
 
-  for (const client of clientsToClose) {
-    try {
-      if (typeof client.quit === "function") {
-        await client.quit();
-      } else if (typeof client.disconnect === "function") {
-        client.disconnect();
-      }
-    } catch (_) {
-      try {
-        client.disconnect?.();
-      } catch (_ignored) {
-        // Ignore cleanup errors
-      }
-    }
-  }
+  await cleanupRedisClients([...new Set(clientsToClose.filter(Boolean))]);
 }
 
 function extractSocketToken(socket) {
@@ -134,6 +399,10 @@ function extractSocketToken(socket) {
 async function authenticateSocketHandshake(socket, next) {
   try {
     await ensureAdapterReady();
+
+    if (process.env.NODE_ENV === "production" && !getSocketReadiness().ready) {
+      return next(new Error("Realtime coordination service unavailable"));
+    }
 
     const token = extractSocketToken(socket);
     if (!token) {
@@ -187,6 +456,10 @@ function attachSocketServer(socketIo, options = {}) {
 
   if (options.enableRedis !== false) {
     setupSocketAdapter(socketIo, options);
+  } else {
+    adapterReadyPromise = Promise.resolve(false);
+    adapterMode = process.env.NODE_ENV === "production" ? "unconfigured" : "local";
+    adapterError = null;
   }
 
   socketIo.use(authenticateSocketHandshake);
@@ -303,5 +576,9 @@ module.exports = {
   disconnectUserSockets,
   getSocketRedisUrl,
   getSocketAdapterMode,
+  getSocketReadiness,
+  sanitizeRedisError,
+  createBoundedRetryStrategy,
   isAuthorizedUserRoom,
+  MAX_RECONNECT_ATTEMPTS,
 };

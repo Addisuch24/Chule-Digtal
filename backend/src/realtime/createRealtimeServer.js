@@ -3,6 +3,7 @@ const { Server } = require("socket.io");
 const app = require("../app");
 const socketService = require("../services/socketService");
 const { getCorsOrigin } = require("../config/env");
+const { normalizeVercelRequestUrl } = require("../utils/vercelRequest");
 
 /**
  * Creates the HTTP server and attaches Socket.IO configured for both
@@ -23,6 +24,10 @@ function createRealtimeServer(options = {}) {
 
   socketService.attachSocketServer(io, options);
 
+  // Normalize Vercel rewrite paths before Socket.IO or Express inspects req.url
+  httpServer.prependListener("request", normalizeVercelRequestUrl);
+  httpServer.prependListener("upgrade", normalizeVercelRequestUrl);
+
   return {
     app,
     httpServer,
@@ -33,4 +38,5 @@ function createRealtimeServer(options = {}) {
 
 module.exports = {
   createRealtimeServer,
+  normalizeVercelRequestUrl,
 };

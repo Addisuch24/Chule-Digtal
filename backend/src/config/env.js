@@ -128,10 +128,39 @@ function getWebAppUrl() {
   return "http://localhost:5173";
 }
 
+/**
+ * Summarizes Redis/Upstash configuration readiness without exposing credentials.
+ */
+function getRedisEnvSummary(env = process.env) {
+  const rateLimitUrl = (
+    env.UPSTASH_REDIS_REST_URL ||
+    env.KV_REST_API_URL ||
+    ""
+  ).trim();
+  const rateLimitToken = (
+    env.UPSTASH_REDIS_REST_TOKEN ||
+    env.KV_REST_API_TOKEN ||
+    ""
+  ).trim();
+  const socketRedisUrl = (
+    env.UPSTASH_REDIS_URL ||
+    env.REDIS_URL ||
+    env.KV_URL ||
+    ""
+  ).trim();
+
+  return {
+    isProduction: env.NODE_ENV === "production",
+    rateLimitConfigured: Boolean(rateLimitUrl && rateLimitToken),
+    socketRedisConfigured: Boolean(socketRedisUrl),
+  };
+}
+
 module.exports = {
   validateEnv,
   getJwtSecret,
   getCorsOrigin,
   getWebAppUrl,
+  getRedisEnvSummary,
   KNOWN_PLACEHOLDER_SECRET,
 };
