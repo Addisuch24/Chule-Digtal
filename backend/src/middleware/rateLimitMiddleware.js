@@ -422,10 +422,28 @@ const RATE_LIMIT_POLICIES = {
   },
 };
 
+function getRateLimitReadiness(env = process.env) {
+  const isProduction = env.NODE_ENV === "production";
+  const configured = Boolean(getUpstashRestConfig(env));
+  const status = configured
+    ? "upstash"
+    : isProduction
+      ? "unconfigured"
+      : "local";
+
+  return {
+    status,
+    configured,
+    ready: configured || !isProduction,
+    failClosedInProd: true,
+  };
+}
+
 module.exports = {
   createRateLimiter,
   resetRateLimiters,
   getUpstashRestConfig,
+  getRateLimitReadiness,
   setRateLimitClientFactoryForTests,
   resetUpstashClientCache,
   RATE_LIMIT_POLICIES,

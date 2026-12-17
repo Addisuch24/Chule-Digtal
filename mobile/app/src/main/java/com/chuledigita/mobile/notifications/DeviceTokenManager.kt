@@ -16,8 +16,12 @@ import java.util.UUID
  * push notification registry, supporting both logged-in and logged-out delivery.
  */
 class DeviceTokenManager(
-    private val context: Context,
-    private val apiService: ApiService
+    context: Context?,
+    private val apiService: ApiService,
+    customPrefs: SharedPreferences? = null,
+    private val eventLogger: (String) -> Unit = { message ->
+        runCatching { Log.d(TAG, message) }
+    }
 ) {
     companion object {
         private const val TAG = "DeviceTokenManager"
@@ -26,7 +30,9 @@ class DeviceTokenManager(
     }
 
     private val prefs: SharedPreferences =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        customPrefs
+            ?: requireNotNull(context) { "Context or customPrefs must be provided" }
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val scope = CoroutineScope(Dispatchers.IO)
 
     /**
@@ -37,7 +43,7 @@ class DeviceTokenManager(
         if (token.isNullOrBlank()) {
             token = "android_${UUID.randomUUID()}"
             prefs.edit().putString(KEY_DEVICE_TOKEN, token).apply()
-            Log.d(TAG, "Generated new persistent device push token: $token")
+            eventLogger("Generated new persistent device registration")
         }
         return token
     }
@@ -58,12 +64,12 @@ class DeviceTokenManager(
                 )
                 val response = apiService.registerDevice(request)
                 if (response.isSuccessful) {
-                    Log.d(TAG, "Successfully registered device push token with backend (userId=$userId)")
+                    eventLogger("Successfully synced device registration with backend")
                 } else {
-                    Log.w(TAG, "Device registration returned non-success HTTP ${response.code()}")
+                    eventLogger("Device registration returned non-success HTTP ${response.code()}")
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to register device push token: ${e.message}")
+                eventLogger("Failed to register device: ${e.message}")
             }
         }
     }
@@ -77,10 +83,10 @@ class DeviceTokenManager(
             try {
                 val response = apiService.logoutDevice(LogoutDeviceRequest(deviceToken = token))
                 if (response.isSuccessful) {
-                    Log.d(TAG, "Successfully disassociated user account from device push token")
+                    eventLogger("Successfully disassociated user account from device registration")
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to disassociate device on logout: ${e.message}")
+                eventLogger("Failed to disassociate device on logout: ${e.message}")
             }
         }
     }

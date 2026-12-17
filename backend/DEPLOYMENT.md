@@ -1,7 +1,7 @@
 # Chule Digital — Vercel, Supabase & Upstash Production Deployment Guide
 
 This guide documents the production architecture for Chule Digital using:
-- **Vercel Functions (Fluid Compute)** for REST APIs and native Socket.IO WebSockets ([backend/index.js](index.js), [backend/vercel.json](vercel.json))
+- **Vercel Functions (Fluid Compute)** for REST APIs and native Socket.IO WebSockets ([backend/index.js](index.js), [backend/api/index.js](api/index.js), [backend/vercel.json](vercel.json))
 - **Vercel Static/Vite Hosting** for the React Web client (`web/`)
 - **Supabase PostgreSQL** (via pooled connection)
 - **Upstash Redis** for distributed rate limiting (`@upstash/ratelimit` + `@upstash/redis`) and cross-instance Socket.IO coordination (`@socket.io/redis-adapter` + `ioredis`)
@@ -11,9 +11,10 @@ This guide documents the production architecture for Chule Digital using:
 ## 1. Vercel Project Architecture & Fluid Compute
 
 1. **Backend Vercel Project (`Root Directory: backend`)**
-   - **Entry Point**: `index.js` exports the `http.Server` (`createRealtimeServer()`) without calling `.listen()`.
+   - **Entry Point**: `api/index.js` re-exports `index.js`, which exports the `http.Server` (`createRealtimeServer()`) without calling `.listen()`.
    - **Fluid Compute**: Explicitly enabled in `backend/vercel.json` (`"fluid": true`) and must remain enabled in **Vercel Project Settings → Functions → Fluid Compute**.
-   - **Routing**: `backend/vercel.json` rewrites `/(.*)` → `/index.js` so both `/api/*` REST endpoints and `/socket.io/*` WebSocket upgrades reach the exported server.
+   - **Routing & Rewrite Normalization**: `backend/vercel.json` rewrites `/(.*)` → `/api/index.js?__vercel_path=/$1`, and `normalizeVercelRequestUrl` restores the original `/api/*` or `/socket.io/*` path before Socket.IO or Express inspects `req.url` (preventing Vercel's `Cannot GET /index.js` rewrite error).
+   - **Readiness Enforcement (`/api/health/ready`)**: Distinguishes database readiness from Redis/realtime and Upstash rate-limiting readiness. In `NODE_ENV=production`, Socket.IO refuses silent fallback to local in-memory rooms and returns `503` readiness until Redis (`UPSTASH_REDIS_URL`) and Upstash REST (`UPSTASH_REDIS_REST_*`) are active.
    - **WebSocket Transport**: Both Web (`web/src/services/socket.js`) and Android (`SocketManager.kt`) connect using `transports: ["websocket"]` directly (`upgrade: false`) to avoid multi-request HTTP long-polling across serverless instances.
    - **Connection Lifespan & Recovery**: Fluid Compute pins each WebSocket to the accepting instance until instance lifecycle/execution limits cycle the connection. Both Web and Android use bounded exponential reconnect (`1s`–`15s`, max `10` attempts), refresh JWTs before reconnect attempts, and recover missed notifications via persistent REST (`GET /api/notifications/recipient/:recipientId`).
 

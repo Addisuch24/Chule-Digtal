@@ -1,21 +1,24 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# Preserve generic type metadata & annotations required by Retrofit and Gson
+-keepattributes Signature,InnerClasses,EnclosingMethod
+-keepattributes *Annotation*
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Preserve Gson internals and stream classes
+-keep class sun.misc.Unsafe { *; }
+-keep class com.google.gson.stream.** { *; }
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Preserve all Retrofit/Gson request/response DTOs and domain models (many fields rely on Kotlin property names without @SerializedName)
+-keep class com.chuledigita.mobile.data.remote.model.** { *; }
+-keepclassmembers class com.chuledigita.mobile.data.remote.model.** { *; }
+-keep class com.chuledigita.mobile.domain.model.** { *; }
+-keepclassmembers class com.chuledigita.mobile.domain.model.** { *; }
+-keep class com.chuledigita.mobile.data.remote.RegisterDeviceRequest { *; }
+-keep class com.chuledigita.mobile.data.remote.LogoutDeviceRequest { *; }
+-keep class com.chuledigita.mobile.data.remote.DeviceRegistrationResponse { *; }
+-keep class com.chuledigita.mobile.data.remote.HealthResponse { *; }
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Preserve Retrofit service interface methods and parameter signatures
+-keep interface com.chuledigita.mobile.data.remote.ApiService { *; }
+
+# Socket.IO & Engine.IO reflection/event classes
+-keep class io.socket.** { *; }
+-keepclassmembers class io.socket.** { *; }
