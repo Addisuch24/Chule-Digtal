@@ -86,15 +86,19 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-// Readiness health check (distinguishes database from Redis/realtime & rate-limit readiness)
+// Readiness health check (distinguishes database, PostgreSQL rate limiter, and Supabase Realtime)
 app.get("/api/health/ready", async (req, res) => {
   const pool = require("./config/db");
   const isProduction = process.env.NODE_ENV === "production";
 
   let databaseReady = false;
+  let rateLimitFnExists = false;
   try {
-    await pool.query("SELECT 1");
+    const dbRes = await pool.query(
+      "SELECT 1 AS ok, to_regprocedure('public.consume_rate_limit(text, integer, integer)') IS NOT NULL AS rate_limit_ready"
+    );
     databaseReady = true;
+    rateLimitFnExists = Boolean(dbRes.rows?.[0]?.rate_limit_ready);
   } catch (error) {
     console.error("[DB READINESS ERROR]", { code: error.code, message: error.message, name: error.name });
   }
@@ -102,37 +106,43 @@ app.get("/api/health/ready", async (req, res) => {
   const realtime = socketService.getSocketReadiness();
   const rateLimiting = getRateLimitReadiness();
 
+  const rateLimitReady = databaseReady && rateLimitFnExists && rateLimiting.ready;
   const realtimeHealthy = isProduction
     ? realtime.ready
     : realtime.mode !== "failed" &&
       realtime.mode !== "unconfigured" &&
       realtime.mode !== "reconnecting";
-  const rateLimitHealthy = isProduction ? rateLimiting.ready : true;
-  const overallReady = databaseReady && realtimeHealthy && rateLimitHealthy;
+  const overallReady = databaseReady && rateLimitReady && realtimeHealthy;
 
   const dependencies = {
     database: {
       status: databaseReady ? "ready" : "unavailable",
       ready: databaseReady,
     },
+    rateLimiting: {
+      status: !databaseReady
+        ? "unavailable"
+        : !rateLimitFnExists
+          ? "schema_missing"
+          : rateLimiting.status,
+      backend: "postgresql",
+      schemaReady: rateLimitFnExists,
+      ready: rateLimitReady,
+    },
     realtime: {
       status: realtime.status,
       mode: realtime.mode,
+      transport: realtime.transport,
       distributed: realtime.distributed,
       ready: realtime.ready,
-    },
-    rateLimiting: {
-      status: rateLimiting.status,
-      configured: rateLimiting.configured,
-      ready: rateLimiting.ready,
     },
   };
 
   if (!overallReady) {
     const failedParts = [];
     if (!databaseReady) failedParts.push("database");
+    if (!rateLimitReady) failedParts.push("rateLimiting");
     if (!realtimeHealthy) failedParts.push("realtime");
-    if (!rateLimitHealthy) failedParts.push("rateLimiting");
 
     return res.status(503).json({
       success: false,
@@ -144,8 +154,8 @@ app.get("/api/health/ready", async (req, res) => {
   return res.status(200).json({
     success: true,
     message: isProduction
-      ? "Database and distributed Redis dependencies are ready"
-      : "Database connection is ready",
+      ? "Supabase database, PostgreSQL rate limiter, and Supabase Realtime are ready"
+      : "Database and PostgreSQL rate limiter are ready",
     dependencies,
   });
 });

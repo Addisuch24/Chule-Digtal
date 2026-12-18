@@ -1,20 +1,50 @@
 require("dotenv").config();
 
 const KNOWN_PLACEHOLDER_SECRET = "chule_digita_change_this_to_a_long_random_secret";
-function isPlaceholderSecret(secret) {
-  if (!secret || !secret.trim()) return true;
 
-  const value = secret.trim();
+function isPlaceholderSecret(value) {
+  if (!value || !value.trim()) return true;
 
+  const trimmed = value.trim();
   return (
-    value === KNOWN_PLACEHOLDER_SECRET ||
-
-    /replace[_ -]?with|change[_ -]?this|your[_ -]|placeholder|example[_ -]?secret|changeme|todo/i.test(value)
+    trimmed === KNOWN_PLACEHOLDER_SECRET ||
+    /replace[_ -]?with|change[_ -]?this|your[_ -]|placeholder|example[_ -]?secret|changeme|todo|your-project/i.test(
+      trimmed
+    )
   );
 }
+
+function isDatabaseConfigured(env = process.env) {
+  const hasDbUrl = Boolean(
+    (env.DATABASE_URL && env.DATABASE_URL.trim()) ||
+      (env.SUPABASE_DB_URL && env.SUPABASE_DB_URL.trim())
+  );
+
+  if (hasDbUrl) return true;
+
+  return Boolean(
+    (env.PGHOST || env.DB_HOST) &&
+      (env.PGUSER || env.DB_USER) &&
+      (env.PGDATABASE || env.DB_NAME)
+  );
+}
+
+function getSupabaseConfig(env = process.env) {
+  const url = (env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
+  const serviceRoleKey = (env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  const anonKey = (env.SUPABASE_ANON_KEY || "").trim();
+
+  return {
+    url: url || null,
+    serviceRoleKey: serviceRoleKey || null,
+    anonKey: anonKey || null,
+  };
+}
+
 /**
  * Validates that all critical environment variables are present and secure.
- * In production (NODE_ENV=production), enforces strict secret length and prohibits known placeholders.
+ * In production (NODE_ENV=production), enforces JWT secret quality, DB config,
+ * explicit CORS_ORIGIN, and Supabase server credentials (no Redis/Upstash).
  *
  * @throws {Error} If any production requirement is violated.
  */
@@ -34,7 +64,7 @@ function validateEnv() {
 
     const hasDbUrl = Boolean(
       (process.env.DATABASE_URL && process.env.DATABASE_URL.trim()) ||
-      (process.env.SUPABASE_DB_URL && process.env.SUPABASE_DB_URL.trim())
+        (process.env.SUPABASE_DB_URL && process.env.SUPABASE_DB_URL.trim())
     );
 
     if (!process.env.PGHOST && !process.env.DB_HOST && !hasDbUrl) {
@@ -50,6 +80,24 @@ function validateEnv() {
     const corsOrigin = process.env.CORS_ORIGIN;
     if (!corsOrigin || corsOrigin.trim() === "" || corsOrigin.trim() === "*") {
       errors.push("CORS_ORIGIN must be explicitly set to trusted domain(s) in production (wildcard '*' is forbidden).");
+    }
+
+    const { url: supabaseUrl, serviceRoleKey } = getSupabaseConfig(process.env);
+    if (!supabaseUrl || isPlaceholderSecret(supabaseUrl)) {
+      errors.push("SUPABASE_URL is required in production for Supabase Realtime.");
+    } else {
+      try {
+        const parsed = new URL(supabaseUrl);
+        if (parsed.protocol !== "https:") {
+          errors.push("SUPABASE_URL must use https:// in production.");
+        }
+      } catch (_err) {
+        errors.push("SUPABASE_URL must be a valid URL in production.");
+      }
+    }
+
+    if (!serviceRoleKey || isPlaceholderSecret(serviceRoleKey) || serviceRoleKey.length < 20) {
+      errors.push("SUPABASE_SERVICE_ROLE_KEY is required in production for private Realtime broadcast authorization.");
     }
   }
 
@@ -103,7 +151,6 @@ function getCorsOrigin() {
     return origin.trim();
   }
 
-  // Development / Test default: allow all
   return "*";
 }
 
@@ -129,30 +176,19 @@ function getWebAppUrl() {
 }
 
 /**
- * Summarizes Redis/Upstash configuration readiness without exposing credentials.
+ * Summarizes Supabase PostgreSQL & Realtime configuration readiness without exposing secrets.
  */
-function getRedisEnvSummary(env = process.env) {
-  const rateLimitUrl = (
-    env.UPSTASH_REDIS_REST_URL ||
-    env.KV_REST_API_URL ||
-    ""
-  ).trim();
-  const rateLimitToken = (
-    env.UPSTASH_REDIS_REST_TOKEN ||
-    env.KV_REST_API_TOKEN ||
-    ""
-  ).trim();
-  const socketRedisUrl = (
-    env.UPSTASH_REDIS_URL ||
-    env.REDIS_URL ||
-    env.KV_URL ||
-    ""
-  ).trim();
-
+function getSupabaseEnvSummary(env = process.env) {
+  const { url, serviceRoleKey } = getSupabaseConfig(env);
   return {
     isProduction: env.NODE_ENV === "production",
-    rateLimitConfigured: Boolean(rateLimitUrl && rateLimitToken),
-    socketRedisConfigured: Boolean(socketRedisUrl),
+    databaseConfigured: isDatabaseConfigured(env),
+    supabaseRealtimeConfigured: Boolean(
+      url &&
+        !isPlaceholderSecret(url) &&
+        serviceRoleKey &&
+        !isPlaceholderSecret(serviceRoleKey)
+    ),
   };
 }
 
@@ -161,6 +197,8 @@ module.exports = {
   getJwtSecret,
   getCorsOrigin,
   getWebAppUrl,
-  getRedisEnvSummary,
+  getSupabaseConfig,
+  getSupabaseEnvSummary,
+  isDatabaseConfigured,
   KNOWN_PLACEHOLDER_SECRET,
 };

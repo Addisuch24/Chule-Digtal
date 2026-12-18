@@ -1,50 +1,12 @@
-const { Ratelimit } = require("@upstash/ratelimit");
-const { Redis } = require("@upstash/redis");
+const pool = require("../config/db");
+const { isDatabaseConfigured } = require("../config/env");
 const { getTrustedClientIp } = require("../utils/clientIp");
 
+const DEFAULT_DB_TIMEOUT_MS = 3000;
 const localStores = [];
-let customUpstashLimiterFactory = null;
-let cachedUpstashRedisClient = null;
-let cachedUpstashConfigKey = null;
-
-/**
- * Resolves Upstash Redis REST credentials from standard Upstash or Vercel KV env vars.
- * Never logs secrets or tokens.
- */
-function getUpstashRestConfig(env = process.env) {
-  const url = (
-    env.UPSTASH_REDIS_REST_URL ||
-    env.KV_REST_API_URL ||
-    ""
-  ).trim();
-  const token = (
-    env.UPSTASH_REDIS_REST_TOKEN ||
-    env.KV_REST_API_TOKEN ||
-    ""
-  ).trim();
-
-  if (!url || !token) {
-    return null;
-  }
-
-  return { url, token };
-}
-
-function getOrCreateUpstashRedisClient() {
-  const config = getUpstashRestConfig();
-  if (!config) return null;
-
-  const configKey = `${config.url}|${config.token.length}`;
-  if (!cachedUpstashRedisClient || cachedUpstashConfigKey !== configKey) {
-    cachedUpstashRedisClient = new Redis({
-      url: config.url,
-      token: config.token,
-    });
-    cachedUpstashConfigKey = configKey;
-  }
-
-  return cachedUpstashRedisClient;
-}
+let customRateLimitStore = null;
+let lastStoreHealthy = true;
+let lastStoreError = null;
 
 function parseWindowToMs(windowValue) {
   if (typeof windowValue === "number" && Number.isFinite(windowValue)) {
@@ -62,22 +24,15 @@ function parseWindowToMs(windowValue) {
     h: 60 * 60 * 1000,
     d: 24 * 60 * 60 * 1000,
   };
-  return amount * (multipliers[unit] || 60 * 1000);
-}
-
-function formatUpstashDuration(windowMs) {
-  const seconds = Math.max(1, Math.ceil(windowMs / 1000));
-  if (seconds % 3600 === 0) return `${seconds / 3600} h`;
-  if (seconds % 60 === 0) return `${seconds / 60} m`;
-  return `${seconds} s`;
+  return Math.max(1000, amount * (multipliers[unit] || 60 * 1000));
 }
 
 /**
- * Local in-memory sliding-window store used ONLY in local dev/test when
- * Upstash REST credentials are unset, or as a strictly bounded degraded fallback
- * for non-auth business mutations when `failMode === "degraded"`.
+ * Bounded per-instance sliding window used ONLY as an emergency degraded cap
+ * for secondary `failMode: "degraded"` business routes if PostgreSQL transiently fails.
+ * Security-critical routes (`failMode: "closed"`) never use this fallback.
  */
-class LocalSlidingWindowStore {
+class DegradedLocalSlidingWindowStore {
   constructor() {
     this.buckets = new Map();
     localStores.push(this.buckets);
@@ -126,7 +81,56 @@ class LocalSlidingWindowStore {
   }
 }
 
-const sharedLocalStore = new LocalSlidingWindowStore();
+const degradedLocalStore = new DegradedLocalSlidingWindowStore();
+
+function sanitizeStoreError(err) {
+  const msg = err?.message ? String(err.message) : "Rate limit database unavailable";
+  return msg.replace(/postgres(?:ql)?:\/\/[^\s]+/gi, "[REDACTED_DB_URL]");
+}
+
+async function queryWithTimeout(sql, params, timeoutMs = DEFAULT_DB_TIMEOUT_MS) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      pool.query(sql, params),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error("PostgreSQL rate-limit query timed out"));
+        }, timeoutMs);
+        if (typeof timer.unref === "function") {
+          timer.unref();
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+async function consumePostgresRateLimit(scopedKey, maxRequests, windowMs) {
+  const res = await queryWithTimeout(
+    `SELECT allowed, current_count, limit_max, remaining, reset_at
+     FROM public.consume_rate_limit($1, $2, $3)`,
+    [scopedKey, maxRequests, windowMs]
+  );
+
+  const row = res.rows?.[0];
+  if (!row) {
+    throw new Error("Empty result from public.consume_rate_limit");
+  }
+
+  lastStoreHealthy = true;
+  lastStoreError = null;
+
+  return {
+    success: Boolean(row.allowed),
+    limit: Number(row.limit_max),
+    remaining: Number(row.remaining),
+    reset: new Date(row.reset_at).getTime(),
+  };
+}
 
 function resolveIdentifier(req, keyType) {
   if (keyType === "user") {
@@ -168,8 +172,9 @@ function sendRateLimitExceeded(res, message, { limit, remaining, reset }) {
 }
 
 /**
- * Builds a distributed Upstash rate-limit middleware with explicit local development
- * fallback and fail-closed security protection in production.
+ * Builds a distributed PostgreSQL-backed rate-limit middleware using atomic DB upserts.
+ * Security-critical routes (`failMode: "closed"`) always fail closed with HTTP 503 if DB
+ * rate-limit storage is unavailable—never silently falling back to unlimited requests.
  *
  * @param {Object} options
  * @param {number} [options.windowMs] - Window in ms (default 15m).
@@ -189,39 +194,9 @@ function createRateLimiter({
   failMode = "closed",
   message = "Too many requests. Please try again later.",
 } = {}) {
-  const effectiveWindowMs = window ? parseWindowToMs(window) : parseWindowToMs(windowMs || 15 * 60 * 1000);
-  const upstashDuration = window || formatUpstashDuration(effectiveWindowMs);
-
-  let upstashLimiter = null;
-  let upstashLimiterConfigKey = null;
-
-  function getUpstashLimiter(effectiveMax) {
-    if (customUpstashLimiterFactory) {
-      return customUpstashLimiterFactory({
-        prefix: `chule:${keyPrefix}`,
-        max: effectiveMax,
-        window: upstashDuration,
-        windowMs: effectiveWindowMs,
-      });
-    }
-
-    const redis = getOrCreateUpstashRedisClient();
-    if (!redis) return null;
-
-    const configKey = `${cachedUpstashConfigKey}|${effectiveMax}|${upstashDuration}`;
-    if (!upstashLimiter || upstashLimiterConfigKey !== configKey) {
-      upstashLimiter = new Ratelimit({
-        redis,
-        limiter: Ratelimit.slidingWindow(effectiveMax, upstashDuration),
-        prefix: `chule:${keyPrefix}`,
-        analytics: false,
-        timeout: 2500,
-      });
-      upstashLimiterConfigKey = configKey;
-    }
-
-    return upstashLimiter;
-  }
+  const effectiveWindowMs = window
+    ? parseWindowToMs(window)
+    : parseWindowToMs(windowMs || 15 * 60 * 1000);
 
   return async function rateLimitMiddleware(req, res, next) {
     const isProduction = process.env.NODE_ENV === "production";
@@ -240,83 +215,53 @@ function createRateLimiter({
     }
 
     const scopedKey = `${keyPrefix}:${identifier}`;
-    const limiter = getUpstashLimiter(effectiveMax);
 
-    if (limiter) {
-      try {
-        const result = await limiter.limit(scopedKey);
-        const resetMs = Number(result.reset) > 1e12 ? Number(result.reset) : Number(result.reset) * 1000;
-        res.setHeader("X-RateLimit-Limit", String(result.limit));
-        res.setHeader("X-RateLimit-Remaining", String(Math.max(0, result.remaining)));
-        res.setHeader("X-RateLimit-Reset", String(Math.ceil(resetMs / 1000)));
+    try {
+      const result = customRateLimitStore
+        ? await customRateLimitStore.limit(scopedKey, effectiveMax, effectiveWindowMs)
+        : await consumePostgresRateLimit(scopedKey, effectiveMax, effectiveWindowMs);
 
-        if (!result.success) {
-          return sendRateLimitExceeded(res, message, result);
-        }
-        return next();
-      } catch (err) {
-        console.error(
-          `[RATE LIMIT] Upstash error on policy '${keyPrefix}': ${err.message}`
-        );
+      const resetMs =
+        Number(result.reset) > 1e12
+          ? Number(result.reset)
+          : Number(result.reset || 0) * 1000;
 
-        if (failMode === "closed") {
-          res.setHeader("Retry-After", "30");
-          return res.status(503).json({
-            success: false,
-            code: "RATE_LIMIT_UNAVAILABLE",
-            message:
-              "Security rate limiter is temporarily unavailable. Please try again shortly.",
-          });
-        }
+      res.setHeader("X-RateLimit-Limit", String(result.limit));
+      res.setHeader("X-RateLimit-Remaining", String(Math.max(0, result.remaining)));
+      res.setHeader("X-RateLimit-Reset", String(Math.ceil(resetMs / 1000)));
 
-        // Degraded fallback for secondary business routes: enforce tight per-instance cap
-        const degradedMax = Math.max(1, Math.min(effectiveMax, 10));
-        const localResult = sharedLocalStore.limit(
-          `degraded:${scopedKey}`,
-          degradedMax,
-          effectiveWindowMs
-        );
-        if (!localResult.success) {
-          return sendRateLimitExceeded(res, message, localResult);
-        }
-        return next();
+      if (!result.success) {
+        return sendRateLimitExceeded(res, message, result);
       }
-    }
+      return next();
+    } catch (err) {
+      const safeErr = sanitizeStoreError(err);
+      lastStoreHealthy = false;
+      lastStoreError = safeErr;
+      console.error(`[RATE LIMIT] Storage error on policy '${keyPrefix}': ${safeErr}`);
 
-    // Upstash Redis is not configured
-    if (isProduction && failMode === "closed") {
-      console.error(
-        `[RATE LIMIT] Upstash REST credentials missing in production for fail-closed policy '${keyPrefix}'.`
+      if (failMode === "closed") {
+        res.setHeader("Retry-After", "30");
+        return res.status(503).json({
+          success: false,
+          code: "RATE_LIMIT_UNAVAILABLE",
+          message:
+            "Security rate limiter is temporarily unavailable. Please try again shortly.",
+        });
+      }
+
+      // Secondary business mutations (`failMode: "degraded"`) enforce a strict local cap
+      const degradedMax = Math.max(1, Math.min(effectiveMax, 10));
+      const degradedResult = degradedLocalStore.limit(
+        `degraded:${scopedKey}`,
+        degradedMax,
+        effectiveWindowMs
       );
-      res.setHeader("Retry-After", "30");
-      return res.status(503).json({
-        success: false,
-        code: "RATE_LIMIT_UNAVAILABLE",
-        message:
-          "Security rate limiter is not configured. Please contact the administrator.",
-      });
+      if (!degradedResult.success) {
+        return sendRateLimitExceeded(res, message, degradedResult);
+      }
+      return next();
     }
-
-    // Documented local dev/test fallback (or degraded fallback when unconfigured)
-    const fallbackCap =
-      isProduction && failMode === "degraded"
-        ? Math.max(1, Math.min(effectiveMax, 10))
-        : effectiveMax;
-    const localResult = sharedLocalStore.limit(
-      scopedKey,
-      fallbackCap,
-      effectiveWindowMs
-    );
-    const resetEpoch = Math.ceil(localResult.reset / 1000);
-    res.setHeader("X-RateLimit-Limit", String(localResult.limit));
-    res.setHeader("X-RateLimit-Remaining", String(localResult.remaining));
-    res.setHeader("X-RateLimit-Reset", String(resetEpoch));
-
-    if (!localResult.success) {
-      return sendRateLimitExceeded(res, message, localResult);
-    }
-
-    return next();
   };
 }
 
@@ -324,15 +269,39 @@ function resetRateLimiters() {
   for (const store of localStores) {
     store.clear();
   }
+  lastStoreHealthy = true;
+  lastStoreError = null;
 }
 
-function setRateLimitClientFactoryForTests(factory) {
-  customUpstashLimiterFactory = factory;
+function setRateLimitStoreForTests(store) {
+  customRateLimitStore = store;
 }
 
-function resetUpstashClientCache() {
-  cachedUpstashRedisClient = null;
-  cachedUpstashConfigKey = null;
+async function cleanupExpiredRateLimits(batchLimit = 1000) {
+  const res = await queryWithTimeout(
+    "SELECT public.cleanup_expired_rate_limits($1) AS deleted",
+    [batchLimit]
+  );
+  return Number(res.rows?.[0]?.deleted || 0);
+}
+
+function getRateLimitReadiness(env = process.env) {
+  const configured = isDatabaseConfigured(env);
+  const ready = configured && lastStoreHealthy;
+  const status = !configured
+    ? "unconfigured"
+    : lastStoreHealthy
+      ? "postgres"
+      : "unavailable";
+
+  return {
+    status,
+    backend: "postgresql",
+    configured,
+    ready,
+    error: lastStoreHealthy ? null : lastStoreError,
+    failClosedOnSecurityRoutes: true,
+  };
 }
 
 /**
@@ -422,29 +391,11 @@ const RATE_LIMIT_POLICIES = {
   },
 };
 
-function getRateLimitReadiness(env = process.env) {
-  const isProduction = env.NODE_ENV === "production";
-  const configured = Boolean(getUpstashRestConfig(env));
-  const status = configured
-    ? "upstash"
-    : isProduction
-      ? "unconfigured"
-      : "local";
-
-  return {
-    status,
-    configured,
-    ready: configured || !isProduction,
-    failClosedInProd: true,
-  };
-}
-
 module.exports = {
   createRateLimiter,
   resetRateLimiters,
-  getUpstashRestConfig,
+  setRateLimitStoreForTests,
+  cleanupExpiredRateLimits,
   getRateLimitReadiness,
-  setRateLimitClientFactoryForTests,
-  resetUpstashClientCache,
   RATE_LIMIT_POLICIES,
 };

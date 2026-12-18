@@ -9,7 +9,7 @@ const accountAuditModel = require("../src/models/accountAuditModel");
 const accountManagementService = require("../src/services/accountManagementService");
 const authService = require("../src/services/authService");
 const { getJwtSecret } = require("../src/config/env");
-const { resetRateLimiters } = require("../src/middleware/rateLimitMiddleware");
+const { resetRateLimiters, setRateLimitStoreForTests } = require("../src/middleware/rateLimitMiddleware");
 
 function createInMemoryDeletionStore() {
   const members = new Map([
@@ -220,8 +220,33 @@ test("Permanent Account Deletion Security & Transaction Suite (Isolated Mock)", 
     return { status: res.status, body: data };
   }
 
+  const isolatedRateLimitStore = new Map();
+
   t.before(async () => {
     resetRateLimiters();
+    setRateLimitStoreForTests({
+      async limit(key, max, windowMs) {
+        const now = Date.now();
+        const existing = isolatedRateLimitStore.get(key);
+        if (!existing || existing.reset <= now) {
+          const entry = { count: 1, reset: now + windowMs };
+          isolatedRateLimitStore.set(key, entry);
+          return {
+            success: true,
+            limit: max,
+            remaining: Math.max(0, max - 1),
+            reset: entry.reset,
+          };
+        }
+        existing.count += 1;
+        return {
+          success: existing.count <= max,
+          limit: max,
+          remaining: Math.max(0, max - existing.count),
+          reset: existing.reset,
+        };
+      },
+    });
     store = createInMemoryDeletionStore();
     mockPool = createMockPool(store);
 
@@ -254,10 +279,13 @@ test("Permanent Account Deletion Security & Transaction Suite (Isolated Mock)", 
 
   t.beforeEach(() => {
     resetRateLimiters();
+    isolatedRateLimitStore.clear();
   });
 
   t.after(async () => {
     resetRateLimiters();
+    isolatedRateLimitStore.clear();
+    setRateLimitStoreForTests(null);
     authModel.findFamilyMemberById = origFindById;
     authModel.findFamilyMemberByUsername = origFindByUsername;
     accountManagementService.deleteMember = origDeleteMemberService;

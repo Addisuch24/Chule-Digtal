@@ -440,7 +440,10 @@ test("Invitation Lifecycle, Authorization & Suspension Integration Suite", async
     assert.ok(auditActions.includes("INVITATION_CREATED"));
     assert.ok(auditActions.includes("INVITATION_ACCEPTED"));
     assert.ok(auditActions.includes("INVITATION_REVOKED"));
-    assert.ok(auditActions.includes("SUPER_ADMIN_BOOTSTRAPPED"));
+    const bootstrapAuditRes = await pool.query(
+      "SELECT COUNT(*)::int AS cnt FROM account_audit_logs WHERE action = 'SUPER_ADMIN_BOOTSTRAPPED'"
+    );
+    assert.ok(bootstrapAuditRes.rows[0].cnt >= 1);
     assert.ok(!JSON.stringify(auditRes.body.data).includes("invite="));
 
     // Normal member CAN update allowed profile fields
