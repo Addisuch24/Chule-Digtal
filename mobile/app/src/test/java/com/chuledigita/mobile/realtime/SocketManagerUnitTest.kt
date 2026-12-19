@@ -1,6 +1,7 @@
 package com.chuledigita.mobile.realtime
 
 import com.chuledigita.mobile.BuildConfig
+import com.chuledigita.mobile.data.remote.ApiConfig
 import com.chuledigita.mobile.data.remote.SocketManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,5 +29,10 @@ class SocketManagerUnitTest {
         assertTrue(BuildConfig.PRODUCTION_API_URL.startsWith("https://"))
         assertTrue(BuildConfig.PRODUCTION_API_URL.endsWith("/api/"))
         assertEquals("https://chule-digita-backend.vercel.app/api/", BuildConfig.PRODUCTION_API_URL)
+
+        val releaseApiUrl = ApiConfig.getEffectiveBaseUrl(isDebug = false, enforceHttps = true)
+        val releaseSocketUrl = ApiConfig.getEffectiveSocketBaseUrl(releaseApiUrl)
+        assertEquals("https://chule-digita-backend.vercel.app/api/", releaseApiUrl)
+        assertEquals("https://chule-digita-backend.vercel.app", releaseSocketUrl)
     }
 }

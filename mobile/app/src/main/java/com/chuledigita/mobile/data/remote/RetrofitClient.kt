@@ -18,6 +18,7 @@ object RetrofitClient {
      */
     private fun createOkHttpClient(sessionRepository: SessionRepository): OkHttpClient {
         val builder = OkHttpClient.Builder()
+            .dns(ResilientProductionDns.shared)
             .connectTimeout(ApiConfig.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(ApiConfig.READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             // Add automatic JWT header injection interceptor using cached token
@@ -33,6 +34,17 @@ object RetrofitClient {
         }
 
         return builder.build()
+    }
+
+    /**
+     * Builds an OkHttpClient for Socket.IO WebSocket transport sharing the resilient DNS resolver.
+     */
+    fun createSocketOkHttpClient(): OkHttpClient {
+        return OkHttpClient.Builder()
+            .dns(ResilientProductionDns.shared)
+            .connectTimeout(ApiConfig.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(ApiConfig.READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
     }
 
     /**
