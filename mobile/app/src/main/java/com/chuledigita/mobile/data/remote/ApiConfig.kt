@@ -58,6 +58,13 @@ object ApiConfig {
     }
 
     /**
+     * Derives the Socket.IO root URL consistently from the authoritative API base URL.
+     */
+    fun getEffectiveSocketBaseUrl(baseUrl: String = getEffectiveBaseUrl()): String {
+        return baseUrl.trim().removeSuffix("api/").removeSuffix("/api").removeSuffix("/")
+    }
+
+    /**
      * Normalizes an http/https API base URL so it ends with a single `/api/` path segment.
      */
     fun normalizeApiBaseUrl(rawUrl: String): String {

@@ -93,6 +93,7 @@ class SocketManager(private val baseUrl: String) {
 
         try {
             val authMap = mutableMapOf<String, String>("token" to token)
+            val socketOkHttpClient = RetrofitClient.createSocketOkHttpClient()
             val options = IO.Options.builder()
                 .setAuth(authMap)
                 .setTransports(arrayOf(WebSocket.NAME))
@@ -103,10 +104,13 @@ class SocketManager(private val baseUrl: String) {
                 .setReconnectionDelay(RECONNECT_DELAY_MS)
                 .setReconnectionDelayMax(RECONNECT_DELAY_MAX_MS)
                 .setRandomizationFactor(0.5)
-                .build()
+                .build().apply {
+                    callFactory = socketOkHttpClient
+                    webSocketFactory = socketOkHttpClient
+                }
 
             // Remove 'api/' suffix from base URL for socket connection if present
-            val socketUrl = baseUrl.removeSuffix("api/").removeSuffix("/")
+            val socketUrl = ApiConfig.getEffectiveSocketBaseUrl(baseUrl)
             val instance = IO.socket(socketUrl, options)
             socket = instance
 
