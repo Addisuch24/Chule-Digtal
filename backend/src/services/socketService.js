@@ -8,6 +8,8 @@ const REALTIME_BUS_TOPIC = "chule:realtime:bus";
 const MAX_RECONNECT_ATTEMPTS = 6;
 const BASE_RECONNECT_DELAY_MS = 200;
 const MAX_RECONNECT_DELAY_MS = 5000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 8000;
+const RECOVERY_COOLDOWN_MS = 15000;
 const DEDUP_TTL_MS = 60 * 1000;
 const MAX_DEDUP_ENTRIES = 2000;
 
@@ -146,6 +148,9 @@ function createSocketCoordinator({ instanceId } = {}) {
   let reconnectAttempts = 0;
   let reconnectTimer = null;
   let lifecycleGeneration = 0;
+  let activeChannelToken = 0;
+  let lastInitOptions = null;
+  let lastFailureAt = 0;
   const seenEvents = new Map();
 
   function recordAndCheckDuplicate(eventId) {
@@ -181,6 +186,7 @@ function createSocketCoordinator({ instanceId } = {}) {
 
   async function cleanupTransportResources() {
     clearReconnectTimer();
+    activeChannelToken += 1;
 
     const activeBusChannel = busChannel;
     const activeHttpChannel = httpSendChannel;
@@ -320,7 +326,9 @@ function createSocketCoordinator({ instanceId } = {}) {
   }
 
   function scheduleBoundedReconnect(startChannelFn, activeGeneration, maxReconnectAttempts) {
-    clearReconnectTimer();
+    if (reconnectTimer) {
+      return;
+    }
     reconnectAttempts += 1;
     const retryFn = createBoundedRetryStrategy(
       () => hasConnectedOnce && activeGeneration === lifecycleGeneration,
@@ -332,6 +340,7 @@ function createSocketCoordinator({ instanceId } = {}) {
       lifecycleGeneration += 1;
       mode = "failed";
       lastError = "Supabase Realtime private channel exhausted reconnect retries";
+      lastFailureAt = Date.now();
       cleanupTransportResources().catch(() => {});
       return;
     }
@@ -339,12 +348,14 @@ function createSocketCoordinator({ instanceId } = {}) {
     mode = "reconnecting";
     lastError = "Supabase Realtime connection interrupted; reconnecting";
     reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
       if (activeGeneration !== lifecycleGeneration) return;
       startChannelFn().catch((err) => {
         if (activeGeneration !== lifecycleGeneration) return;
         const safeMsg = sanitizeRealtimeError(err);
         mode = "failed";
         lastError = safeMsg;
+        lastFailureAt = Date.now();
         cleanupTransportResources().catch(() => {});
       });
     }, delayMs);
@@ -395,6 +406,7 @@ function createSocketCoordinator({ instanceId } = {}) {
             if (status === "SUBSCRIBED") {
               hasConnectedOnce = true;
               reconnectAttempts = 0;
+              lastFailureAt = 0;
               mode = "supabase-realtime";
               lastError = null;
               finishResolve(true);
@@ -408,6 +420,7 @@ function createSocketCoordinator({ instanceId } = {}) {
               if (!hasConnectedOnce) {
                 mode = "failed";
                 lastError = safeMsg;
+                lastFailureAt = Date.now();
                 finishReject(new Error(safeMsg));
               } else {
                 scheduleBoundedReconnect(
@@ -465,24 +478,18 @@ function createSocketCoordinator({ instanceId } = {}) {
     const subscribePrivateBusChannel = async () => {
       if (activeGeneration !== lifecycleGeneration) return false;
 
-      if (busChannel && typeof activeClient.removeChannel === "function") {
-        await activeClient.removeChannel(busChannel).catch(() => {});
-        busChannel = null;
+      const prevChannel = busChannel;
+      busChannel = null;
+      activeChannelToken += 1;
+      if (prevChannel && typeof activeClient.removeChannel === "function") {
+        await activeClient.removeChannel(prevChannel).catch(() => {});
       }
+
+      const channelToken = ++activeChannelToken;
 
       return await new Promise((resolve, reject) => {
         let settled = false;
-        const connectTimeoutMs = options.connectTimeoutMs || 5000;
-        const timeoutHandle = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            reject(new Error("Supabase Realtime subscription timed out"));
-          }
-        }, connectTimeoutMs);
-        if (typeof timeoutHandle.unref === "function") {
-          timeoutHandle.unref();
-        }
-
+        const connectTimeoutMs = options.connectTimeoutMs || DEFAULT_CONNECT_TIMEOUT_MS;
         const nextChannel = activeClient.channel(REALTIME_BUS_TOPIC, {
           config: {
             private: true,
@@ -492,12 +499,29 @@ function createSocketCoordinator({ instanceId } = {}) {
 
         busChannel = nextChannel;
 
+        const timeoutHandle = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            if (busChannel === nextChannel) {
+              busChannel = null;
+              activeChannelToken += 1;
+              if (typeof activeClient.removeChannel === "function") {
+                activeClient.removeChannel(nextChannel).catch(() => {});
+              }
+            }
+            reject(new Error("Supabase Realtime subscription timed out"));
+          }
+        }, connectTimeoutMs);
+        if (typeof timeoutHandle.unref === "function") {
+          timeoutHandle.unref();
+        }
+
         nextChannel
           .on("broadcast", { event: "relay" }, (message) => {
             handleInboundEnvelope(message?.payload ?? message);
           })
           .subscribe((status, err) => {
-            if (activeGeneration !== lifecycleGeneration) {
+            if (activeGeneration !== lifecycleGeneration || channelToken !== activeChannelToken) {
               clearTimeout(timeoutHandle);
               return;
             }
@@ -506,6 +530,7 @@ function createSocketCoordinator({ instanceId } = {}) {
               clearTimeout(timeoutHandle);
               hasConnectedOnce = true;
               reconnectAttempts = 0;
+              lastFailureAt = 0;
               mode = "supabase-realtime";
               lastError = null;
               if (!settled) {
@@ -521,9 +546,19 @@ function createSocketCoordinator({ instanceId } = {}) {
                 err || new Error(`Supabase Realtime channel status: ${status}`)
               );
 
+              // Detach failed channel immediately so Phoenix internal rejoin does not collide with bounded reconnect
+              if (busChannel === nextChannel) {
+                busChannel = null;
+                activeChannelToken += 1;
+                if (typeof activeClient.removeChannel === "function") {
+                  activeClient.removeChannel(nextChannel).catch(() => {});
+                }
+              }
+
               if (!hasConnectedOnce) {
                 mode = "failed";
                 lastError = safeMsg;
+                lastFailureAt = Date.now();
                 if (!settled) {
                   settled = true;
                   reject(new Error(safeMsg));
@@ -549,11 +584,13 @@ function createSocketCoordinator({ instanceId } = {}) {
   }
 
   function setupRealtimeBus(socketIo, options = {}) {
+    lastInitOptions = options && typeof options === "object" ? { ...options } : {};
     adapterReadyPromise = initSupabaseRealtime(socketIo, options).catch((err) => {
       const safeMsg = sanitizeRealtimeError(err);
       console.error("[SOCKET SERVICE] Supabase Realtime bus initialization failed:", safeMsg);
       mode = "failed";
       lastError = safeMsg;
+      lastFailureAt = Date.now();
       return false;
     });
     return adapterReadyPromise;
@@ -561,6 +598,18 @@ function createSocketCoordinator({ instanceId } = {}) {
 
   async function ensureAdapterReady() {
     if (!adapterReadyPromise) return false;
+    const cooldownMs =
+      typeof lastInitOptions?.recoveryCooldownMs === "number"
+        ? lastInitOptions.recoveryCooldownMs
+        : RECOVERY_COOLDOWN_MS;
+    if (
+      mode === "failed" &&
+      io &&
+      lastFailureAt > 0 &&
+      Date.now() - lastFailureAt >= cooldownMs
+    ) {
+      return await setupRealtimeBus(io, lastInitOptions || {});
+    }
     try {
       return await adapterReadyPromise;
     } catch {
@@ -570,11 +619,14 @@ function createSocketCoordinator({ instanceId } = {}) {
 
   async function closeSocketAdapter() {
     lifecycleGeneration += 1;
+    activeChannelToken += 1;
     adapterReadyPromise = null;
     mode = "uninitialized";
     lastError = null;
     hasConnectedOnce = false;
     reconnectAttempts = 0;
+    lastInitOptions = null;
+    lastFailureAt = 0;
     seenEvents.clear();
     await cleanupTransportResources();
   }

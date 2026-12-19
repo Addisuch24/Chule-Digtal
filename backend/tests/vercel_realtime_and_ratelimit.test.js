@@ -984,4 +984,118 @@ test("Supabase-Native Realtime, Private Channels & PostgreSQL Rate Limiting Suit
       await socketService.closeSocketAdapter();
     }
   });
+
+  await t.test("8. Supabase client channel teardown ignores CLOSED callbacks from removed channels and prevents join storms", async () => {
+    const prevEnv = { ...process.env };
+    const { createRealtimeServer } = require("../src/realtime/createRealtimeServer");
+
+    try {
+      process.env.NODE_ENV = "production";
+      process.env.CORS_ORIGIN = "https://chule-digtal.vercel.app";
+      process.env.JWT_SECRET = "test_secret_at_least_32_characters_long_1234";
+      process.env.SUPABASE_URL = "https://previewproj.supabase.co";
+      process.env.SUPABASE_SERVICE_ROLE_KEY = "sb_secret_mock_key_value_for_tests";
+
+      let subscribeCount = 0;
+      const channelCallbacks = [];
+      const mockClient = {
+        channels: [],
+        channel(_topic, _opts) {
+          const ch = {
+            _cb: null,
+            on() {
+              return ch;
+            },
+            subscribe(cb) {
+              subscribeCount += 1;
+              ch._cb = cb;
+              channelCallbacks.push(cb);
+              queueMicrotask(() => cb("SUBSCRIBED"));
+              return ch;
+            },
+            async httpSend() {
+              return { success: true };
+            },
+          };
+          mockClient.channels.push(ch);
+          return ch;
+        },
+        async removeChannel(ch) {
+          // Simulate Phoenix emitting CLOSED asynchronously/synchronously when leaving
+          ch._cb?.("CLOSED");
+          return "ok";
+        },
+        realtime: { disconnect() {} },
+      };
+
+      const server = createRealtimeServer({
+        client: mockClient,
+        maxReconnectAttempts: 3,
+      });
+      await server.ensureReady();
+      assert.strictEqual(subscribeCount, 1);
+      assert.strictEqual(socketService.getSocketReadiness().mode, "supabase-realtime");
+
+      // Simulate single transient disconnect -> removeChannel fires CLOSED on old channel,
+      // which must NOT trigger additional overlapping joins
+      channelCallbacks[0]("CLOSED");
+      await new Promise((r) => setTimeout(r, 320));
+      assert.strictEqual(subscribeCount, 2, "Should reconnect exactly once without join storm");
+      assert.strictEqual(socketService.getSocketReadiness().mode, "supabase-realtime");
+
+      await new Promise((r) => server.io.close(r));
+    } finally {
+      process.env = prevEnv;
+      await socketService.closeSocketAdapter();
+    }
+  });
+
+  await t.test("9. Warm serverless coordinator recovers from failed state after recoveryCooldownMs", async () => {
+    const prevEnv = { ...process.env };
+    const { createRealtimeServer } = require("../src/realtime/createRealtimeServer");
+
+    try {
+      process.env.NODE_ENV = "production";
+      process.env.CORS_ORIGIN = "https://chule-digtal.vercel.app";
+      process.env.JWT_SECRET = "test_secret_at_least_32_characters_long_1234";
+      process.env.SUPABASE_URL = "https://previewproj.supabase.co";
+      process.env.SUPABASE_SERVICE_ROLE_KEY = "sb_secret_mock_key_value_for_tests";
+
+      let shouldFail = true;
+      const flakyTransport = {
+        async subscribe(_topic, _onMessage, onStatus) {
+          if (shouldFail) {
+            onStatus("TIMED_OUT", new Error("Initial cold timeout"));
+            return;
+          }
+          onStatus("SUBSCRIBED");
+        },
+        async publish() {},
+        async close() {},
+      };
+
+      const server = createRealtimeServer({
+        transport: flakyTransport,
+        recoveryCooldownMs: 50,
+      });
+      await server.ensureReady();
+      assert.strictEqual(socketService.getSocketReadiness().mode, "failed");
+
+      // Within cooldown, stays failed/503 even if transport recovers
+      shouldFail = false;
+      await server.ensureReady();
+      assert.strictEqual(socketService.getSocketReadiness().mode, "failed");
+
+      // Once cooldown elapses, next request triggers recovery to supabase-realtime
+      await new Promise((r) => setTimeout(r, 70));
+      await server.ensureReady();
+      assert.strictEqual(socketService.getSocketReadiness().mode, "supabase-realtime");
+      assert.strictEqual(socketService.getSocketReadiness().ready, true);
+
+      await new Promise((r) => server.io.close(r));
+    } finally {
+      process.env = prevEnv;
+      await socketService.closeSocketAdapter();
+    }
+  });
 });
