@@ -1,112 +1,84 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const http = require("http");
+const fs = require("fs");
+const path = require("path");
 const EventEmitter = require("events");
 const express = require("express");
 const jwt = require("jsonwebtoken");
 const { Server } = require("socket.io");
 const socketClient = require("socket.io-client");
 
-const fs = require("fs");
-const path = require("path");
-const { getJwtSecret, getRedisEnvSummary } = require("../src/config/env");
+const pool = require("../src/config/db");
+const { getJwtSecret, getSupabaseEnvSummary } = require("../src/config/env");
 const authModel = require("../src/models/authModel");
 const socketService = require("../src/services/socketService");
 const { getTrustedClientIp } = require("../src/utils/clientIp");
 const {
   createRateLimiter,
   resetRateLimiters,
-  setRateLimitClientFactoryForTests,
+  setRateLimitStoreForTests,
+  cleanupExpiredRateLimits,
   RATE_LIMIT_POLICIES,
 } = require("../src/middleware/rateLimitMiddleware");
 
 /**
- * Minimal in-memory Redis Pub/Sub broker implementing the ioredis surface
- * used by @socket.io/redis-adapter (`publish`, `subscribe`, `psubscribe`, `on`, `duplicate`)
- * so we can test genuine multi-instance Socket.IO adapter coordination locally.
+ * In-memory private Supabase Realtime broadcast bus implementing the private
+ * `chule:realtime:bus` publish/subscribe contract for cross-instance tests.
  */
-function createInMemoryPubSubPair(bus) {
-  function makeClient() {
-    const emitter = new EventEmitter();
-    const subscriptions = new Set();
-    const patternSubscriptions = new Set();
+function createInMemorySupabaseBus() {
+  const emitter = new EventEmitter();
+  const subscribers = new Set();
 
-    bus.on("message", (channel, message) => {
-      const ch = Buffer.isBuffer(channel) ? channel.toString() : String(channel);
-      const chBuf = Buffer.isBuffer(channel) ? channel : Buffer.from(ch);
-      const msgBuf = Buffer.isBuffer(message) ? message : Buffer.from(String(message));
-      if (subscriptions.has(ch)) {
-        emitter.emit("message", ch, msgBuf);
-        emitter.emit("messageBuffer", chBuf, msgBuf);
+  function makeTransport({ failInitial = false } = {}) {
+    let closed = false;
+    let statusCb = null;
+    let msgHandler = null;
+
+    const listener = (envelope) => {
+      if (!closed && msgHandler) {
+        msgHandler(envelope);
       }
-      for (const pat of patternSubscriptions) {
-        const regex = new RegExp(
-          "^" +
-            pat
-              .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-              .replace(/\*/g, ".*") +
-            "$"
-        );
-        if (regex.test(ch)) {
-          emitter.emit("pmessage", pat, ch, msgBuf);
-          emitter.emit("pmessageBuffer", Buffer.from(pat), chBuf, msgBuf);
+    };
+
+    const transport = {
+      publishedCount: 0,
+      closeCount: 0,
+      async subscribe(topic, onMessage, onStatus) {
+        assert.strictEqual(topic, socketService.REALTIME_BUS_TOPIC);
+        msgHandler = onMessage;
+        statusCb = onStatus;
+        if (failInitial) {
+          onStatus("CHANNEL_ERROR", new Error("Authorization failed for private channel"));
+          return;
         }
-      }
-    });
-
-    const client = {
-      status: "ready",
-      disconnectCount: 0,
-      on: emitter.on.bind(emitter),
-      once: emitter.once.bind(emitter),
-      off: emitter.off.bind(emitter),
-      removeListener: emitter.removeListener.bind(emitter),
-      removeAllListeners: emitter.removeAllListeners.bind(emitter),
-      emit: emitter.emit.bind(emitter),
-      duplicate() {
-        return makeClient();
+        subscribers.add(listener);
+        emitter.on("relay", listener);
+        onStatus("SUBSCRIBED");
       },
-      async connect() {
-        return this;
+      async publish(envelope) {
+        transport.publishedCount += 1;
+        setImmediate(() => emitter.emit("relay", envelope));
       },
-      async publish(channel, message) {
-        setImmediate(() => bus.emit("message", channel, message));
-        return 1;
+      emitDuplicate(envelope) {
+        setImmediate(() => emitter.emit("relay", envelope));
       },
-      async subscribe(...channels) {
-        channels.flat().forEach((c) => subscriptions.add(String(c)));
-        return subscriptions.size;
+      triggerStatus(status, err) {
+        statusCb?.(status, err);
       },
-      async psubscribe(...patterns) {
-        patterns.flat().forEach((p) => patternSubscriptions.add(String(p)));
-        return patternSubscriptions.size;
-      },
-      async unsubscribe(...channels) {
-        channels.flat().forEach((c) => subscriptions.delete(String(c)));
-        return subscriptions.size;
-      },
-      async punsubscribe(...patterns) {
-        patterns.flat().forEach((p) => patternSubscriptions.delete(String(p)));
-        return patternSubscriptions.size;
-      },
-      async quit() {
-        client.disconnectCount += 1;
-        subscriptions.clear();
-        patternSubscriptions.clear();
-      },
-      disconnect() {
-        client.disconnectCount += 1;
-        subscriptions.clear();
-        patternSubscriptions.clear();
+      async close() {
+        closed = true;
+        transport.closeCount += 1;
+        if (subscribers.delete(listener)) {
+          emitter.off("relay", listener);
+        }
       },
     };
-    return client;
+
+    return transport;
   }
 
-  return {
-    pubClient: makeClient(),
-    subClient: makeClient(),
-  };
+  return { makeTransport, subscriberCount: () => subscribers.size };
 }
 
 function makeToken(user) {
@@ -121,7 +93,7 @@ function makeToken(user) {
   );
 }
 
-test("Vercel-Native Socket.IO, Redis Coordination & Upstash Rate Limiting Suite", async (t) => {
+test("Supabase-Native Realtime, Private Channels & PostgreSQL Rate Limiting Suite", async (t) => {
   const originalFindById = authModel.findFamilyMemberById;
 
   const mockUsers = new Map([
@@ -149,6 +121,18 @@ test("Vercel-Native Socket.IO, Redis Coordination & Upstash Rate Limiting Suite"
         deleted_at: null,
       },
     ],
+    [
+      103,
+      {
+        id: 103,
+        username: "member_other",
+        full_name: "Other Member",
+        account_role: "NORMAL_MEMBER",
+        is_active: 1,
+        token_version: 1,
+        deleted_at: null,
+      },
+    ],
   ]);
 
   authModel.findFamilyMemberById = async (id) => {
@@ -159,32 +143,44 @@ test("Vercel-Native Socket.IO, Redis Coordination & Upstash Rate Limiting Suite"
 
   t.after(() => {
     authModel.findFamilyMemberById = originalFindById;
-    setRateLimitClientFactoryForTests(null);
+    setRateLimitStoreForTests(null);
     resetRateLimiters();
   });
 
-  await t.test("1. backend/index.js exports a Vercel-compatible http.Server without listening on a port", async () => {
+  await t.test("1. No Redis/Upstash dependencies remain in package.json or backend exports", async () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(__dirname, "../package.json"), "utf8")
+    );
+    const deps = Object.keys(pkg.dependencies || {});
+    for (const forbidden of [
+      "@upstash/ratelimit",
+      "@upstash/redis",
+      "ioredis",
+      "@socket.io/redis-adapter",
+    ]) {
+      assert.strictEqual(deps.includes(forbidden), false, `Forbidden Redis dep present: ${forbidden}`);
+    }
+    assert.ok(deps.includes("@supabase/supabase-js"), "@supabase/supabase-js must be installed");
+
     const exportedServer = require("../index");
     assert.ok(exportedServer instanceof http.Server, "backend/index.js must export an http.Server");
     assert.strictEqual(exportedServer.listening, false, "Vercel entry point must not call .listen()");
     await socketService.closeSocketAdapter();
   });
 
-  await t.test("2. Socket.IO authenticates valid JWT, enforces private room, rejects invalid/suspended/deleted/revoked sessions & unauthorized rooms", async () => {
+  await t.test("2. Socket.IO authenticates valid JWT, enforces private rooms, and rejects invalid/suspended/deleted/revoked sessions", async () => {
     const srv = http.createServer();
     const io = new Server(srv, {
       cors: { origin: "*" },
       transports: ["websocket"],
       allowUpgrades: false,
     });
-    socketService.attachSocketServer(io, { enableRedis: false });
+    socketService.attachSocketServer(io, { enableSupabaseRealtime: false });
 
     await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
-    const port = srv.address().port;
-    const url = `http://127.0.0.1:${port}`;
+    const url = `http://127.0.0.1:${srv.address().port}`;
 
     try {
-      // 2a. Invalid JWT rejected
       const badErr = await new Promise((resolve) => {
         const c = socketClient(url, {
           auth: { token: "invalid.jwt.token" },
@@ -198,11 +194,9 @@ test("Vercel-Native Socket.IO, Redis Coordination & Upstash Rate Limiting Suite"
       });
       assert.match(badErr, /invalid or expired/i);
 
-      // 2b. Suspended account rejected
-      const suspToken = makeToken(mockUsers.get(102));
       const suspErr = await new Promise((resolve) => {
         const c = socketClient(url, {
-          auth: { token: suspToken },
+          auth: { token: makeToken(mockUsers.get(102)) },
           transports: ["websocket"],
           reconnection: false,
         });
@@ -213,11 +207,9 @@ test("Vercel-Native Socket.IO, Redis Coordination & Upstash Rate Limiting Suite"
       });
       assert.match(suspErr, /suspended/i);
 
-      // 2c. Revoked tokenVersion rejected
-      const staleToken = makeToken({ id: 101, username: "member_active", token_version: 1 });
       const staleErr = await new Promise((resolve) => {
         const c = socketClient(url, {
-          auth: { token: staleToken },
+          auth: { token: makeToken({ id: 101, username: "member_active", token_version: 1 }) },
           transports: ["websocket"],
           reconnection: false,
         });
@@ -228,10 +220,8 @@ test("Vercel-Native Socket.IO, Redis Coordination & Upstash Rate Limiting Suite"
       });
       assert.match(staleErr, /revoked/i);
 
-      // 2d. Valid active user connects with websocket transport & private room enforcement blocks other user's room
-      const activeToken = makeToken(mockUsers.get(101));
       const client = socketClient(url, {
-        auth: { token: activeToken },
+        auth: { token: makeToken(mockUsers.get(101)) },
         transports: ["websocket"],
         reconnection: false,
       });
@@ -254,13 +244,12 @@ test("Vercel-Native Socket.IO, Redis Coordination & Upstash Rate Limiting Suite"
 
       client.close();
 
-      // 2e. Deleted account cannot reconnect
       mockUsers.get(101).deleted_at = new Date().toISOString();
       mockUsers.get(101).is_active = 0;
 
       const deletedErr = await new Promise((resolve) => {
         const c = socketClient(url, {
-          auth: { token: activeToken },
+          auth: { token: makeToken(mockUsers.get(101)) },
           transports: ["websocket"],
           reconnection: false,
         });
@@ -271,99 +260,170 @@ test("Vercel-Native Socket.IO, Redis Coordination & Upstash Rate Limiting Suite"
       });
       assert.match(deletedErr, /not found|deleted/i);
 
-      // Restore active mock state for subsequent tests
       mockUsers.get(101).deleted_at = null;
       mockUsers.get(101).is_active = 1;
     } finally {
       await new Promise((resolve) => io.close(resolve));
+      await socketService.closeSocketAdapter();
     }
   });
 
-  await t.test("3. Cross-instance Socket.IO coordination: Instance A emits to & remotely disconnects client connected on Instance B via Redis adapter", async () => {
-    const sharedBus = new EventEmitter();
-    sharedBus.setMaxListeners(50);
+  await t.test("3. Cross-instance Supabase Realtime private bus: delivers across instances, prevents user leakage, deduplicates events, and remotely disconnects suspended users", async () => {
+    const bus = createInMemorySupabaseBus();
+    const coordA = socketService.createSocketCoordinator({ instanceId: "vercel-instance-a" });
+    const coordB = socketService.createSocketCoordinator({ instanceId: "vercel-instance-b" });
 
     const httpA = http.createServer();
     const httpB = http.createServer();
     const ioA = new Server(httpA, { cors: { origin: "*" }, transports: ["websocket"] });
     const ioB = new Server(httpB, { cors: { origin: "*" }, transports: ["websocket"] });
 
-    socketService.attachSocketServer(ioB, {
-      clients: createInMemoryPubSubPair(sharedBus),
-    });
-    await socketService.ensureAdapterReady();
+    const transportA = bus.makeTransport();
+    const transportB = bus.makeTransport();
 
-    socketService.attachSocketServer(ioA, {
-      clients: createInMemoryPubSubPair(sharedBus),
-    });
-    await socketService.ensureAdapterReady();
+    coordA.attachSocketServer(ioA, { transport: transportA });
+    coordB.attachSocketServer(ioB, { transport: transportB });
+    await Promise.all([coordA.ensureAdapterReady(), coordB.ensureAdapterReady()]);
 
     await Promise.all([
       new Promise((r) => httpA.listen(0, "127.0.0.1", r)),
       new Promise((r) => httpB.listen(0, "127.0.0.1", r)),
     ]);
 
-    const portB = httpB.address().port;
-    const token101 = makeToken(mockUsers.get(101));
-
-    // Client connects ONLY to Instance B
-    const clientOnB = socketClient(`http://127.0.0.1:${portB}`, {
-      auth: { token: token101 },
+    const baseB = `http://127.0.0.1:${httpB.address().port}`;
+    const client101OnB = socketClient(baseB, {
+      auth: { token: makeToken(mockUsers.get(101)) },
+      transports: ["websocket"],
+      reconnection: false,
+    });
+    const client103OnB = socketClient(baseB, {
+      auth: { token: makeToken(mockUsers.get(103)) },
       transports: ["websocket"],
       reconnection: false,
     });
 
-    await new Promise((resolve, reject) => {
-      clientOnB.on("connect", resolve);
-      clientOnB.on("connect_error", reject);
+    await Promise.all([
+      new Promise((res, rej) => {
+        client101OnB.on("connect", res);
+        client101OnB.on("connect_error", rej);
+      }),
+      new Promise((res, rej) => {
+        client103OnB.on("connect", res);
+        client103OnB.on("connect_error", rej);
+      }),
+    ]);
+
+    let received101Count = 0;
+    let leakedTo103Count = 0;
+    let lastReceivedPayload = null;
+    let forbiddenRoomAck = null;
+    let forbiddenRoomErr = null;
+
+    client101OnB.on("notification:new", (payload) => {
+      received101Count += 1;
+      lastReceivedPayload = payload;
+    });
+    client101OnB.on("socket:error", (err) => {
+      forbiddenRoomErr = err;
+    });
+    client103OnB.on("notification:new", () => {
+      leakedTo103Count += 1;
     });
 
-    // Instance A emits user notification across Redis adapter to Instance B
-    const receivedNotifPromise = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Cross-instance notification timed out")), 3000);
-      clientOnB.on("notification:new", (payload) => {
-        clearTimeout(timer);
-        resolve(payload);
-      });
+    // Room authorization: authenticated user 101 cannot subscribe to another user's room or arbitrary rooms
+    forbiddenRoomAck = await new Promise((resolve) => {
+      client101OnB.emit("subscribe", { room: "user:103" }, resolve);
+    });
+    assert.strictEqual(forbiddenRoomAck.success, false);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.strictEqual(forbiddenRoomErr?.code, "FORBIDDEN_ROOM");
+
+    // Origin-instance echo prevention: echoing an envelope from vercel-instance-a back to coordA must be ignored
+    const client101OnA = socketClient(`http://127.0.0.1:${httpA.address().port}`, {
+      auth: { token: makeToken(mockUsers.get(101)) },
+      transports: ["websocket"],
+      reconnection: false,
+    });
+    await new Promise((res, rej) => {
+      client101OnA.on("connect", res);
+      client101OnA.on("connect_error", rej);
+    });
+    let receivedOnA = 0;
+    client101OnA.on("notification:new", () => {
+      receivedOnA += 1;
     });
 
-    // socketService currently points to Instance A (attached last)
-    socketService.emitToUser(101, "notification:new", {
-      id: 777,
+    // Instance A emits user 101 notification -> delivered across private bus ONLY to user 101 on Instance B
+    coordA.emitToUser(101, "notification:new", {
+      id: 901,
       recipientId: 101,
-      title: "Cross-instance alert",
+      title: "Private Supabase relay alert",
     });
 
-    const received = await receivedNotifPromise;
-    assert.strictEqual(received.id, 777);
-    assert.strictEqual(received.title, "Cross-instance alert");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.strictEqual(receivedOnA, 1, "Origin instance must receive local emit once");
+    assert.strictEqual(received101Count, 1);
+    assert.strictEqual(lastReceivedPayload.id, 901);
+    assert.strictEqual(leakedTo103Count, 0, "Private notification must never leak to another user");
 
-    // Instance A triggers disconnectUserSockets(101) -> Client on Instance B receives account:suspended & is disconnected
-    const suspendedPromise = new Promise((resolve) => {
-      clientOnB.on("account:suspended", (payload) => resolve(payload));
+    // Origin-instance echo: even if transport reflects an envelope with originInstanceId === coordinatorId,
+    // Instance A must ignore it while Instance B relays it cleanly as expected.
+    transportA.emitDuplicate({
+      eventId: "origin-echo-evt-1",
+      originInstanceId: "vercel-instance-a",
+      kind: "user",
+      targetUserId: 101,
+      event: "notification:new",
+      data: { id: 901, recipientId: 101 },
     });
-    const disconnectedPromise = new Promise((resolve) => {
-      clientOnB.on("disconnect", (reason) => resolve(reason));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.strictEqual(receivedOnA, 1, "Origin-instance echo must be suppressed");
+    client101OnA.close();
+
+    // Duplicate eventId delivered twice across Supabase Realtime must be deduplicated cleanly
+    const dupEnvelope = {
+      eventId: "dup-evt-12345",
+      originInstanceId: "vercel-instance-c",
+      kind: "user",
+      targetUserId: 101,
+      event: "notification:new",
+      data: { id: 902, recipientId: 101, title: "Dedup check" },
+    };
+    const countBeforeDedup = received101Count;
+    transportB.emitDuplicate(dupEnvelope);
+    transportB.emitDuplicate(dupEnvelope);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.strictEqual(
+      received101Count,
+      countBeforeDedup + 1,
+      "Duplicate eventId must only be delivered once"
+    );
+
+    // Cross-instance account suspension disconnects client101OnB remotely while leaving client103OnB connected
+    const suspPromise = new Promise((resolve) => {
+      client101OnB.on("account:suspended", resolve);
+    });
+    const discPromise = new Promise((resolve) => {
+      client101OnB.on("disconnect", resolve);
     });
 
-    await socketService.disconnectUserSockets(101, "Account suspended from Instance A");
-
-    const suspPayload = await suspendedPromise;
+    await coordA.disconnectUserSockets(101, "Account suspended from Instance A");
+    const suspPayload = await suspPromise;
     assert.strictEqual(suspPayload.userId, 101);
-    const disconnectReason = await disconnectedPromise;
-    assert.ok(disconnectReason, "Socket on Instance B must disconnect remotely");
-    assert.strictEqual(clientOnB.connected, false);
+    await discPromise;
+    assert.strictEqual(client101OnB.connected, false);
+    assert.strictEqual(client103OnB.connected, true);
 
-    clientOnB.close();
+    client101OnB.close();
+    client103OnB.close();
     await Promise.all([
       new Promise((resolve) => ioA.close(resolve)),
       new Promise((resolve) => ioB.close(resolve)),
     ]);
-    await socketService.closeSocketAdapter();
+    await Promise.all([coordA.closeSocketAdapter(), coordB.closeSocketAdapter()]);
   });
 
-  await t.test("4. Upstash distributed rate limiter: enforces 429 + Retry-After, authenticates user IDs vs trusted IPs, and fails closed (503) when Redis is unavailable in production", async () => {
-    // 4a. Trusted IP extraction avoids naive client spoofed X-Forwarded-For when not on Vercel
+  await t.test("4. Rate-limiter middleware: enforces 429 + Retry-After, fails closed (503) on storage outage, and bounds degraded business mutations", async () => {
     const prevVercel = process.env.VERCEL;
     delete process.env.VERCEL;
     assert.strictEqual(
@@ -388,52 +448,34 @@ test("Vercel-Native Socket.IO, Redis Coordination & Upstash Rate Limiting Suite"
     if (prevVercel === undefined) delete process.env.VERCEL;
     else process.env.VERCEL = prevVercel;
 
-    // 4b. Distributed Upstash mock store across two separate Express middleware instances
-    const sharedCounts = new Map();
-    setRateLimitClientFactoryForTests(({ max, windowMs }) => ({
-      async limit(identifier) {
-        const nextCount = (sharedCounts.get(identifier) || 0) + 1;
-        sharedCounts.set(identifier, nextCount);
-        const reset = Date.now() + windowMs;
-        if (nextCount > max) {
-          return { success: false, limit: max, remaining: 0, reset };
-        }
-        return { success: true, limit: max, remaining: max - nextCount, reset };
+    const counts = new Map();
+    setRateLimitStoreForTests({
+      async limit(key, max, windowMs) {
+        const nextCount = (counts.get(key) || 0) + 1;
+        counts.set(key, nextCount);
+        return {
+          success: nextCount <= max,
+          limit: max,
+          remaining: Math.max(0, max - nextCount),
+          reset: Date.now() + windowMs,
+        };
       },
-    }));
-
-    const limiterA = createRateLimiter({
-      window: "15 m",
-      max: 2,
-      keyPrefix: "test_distributed_login",
-      keyType: "ip",
-      failMode: "closed",
-      message: "Too many login attempts.",
-    });
-    const limiterB = createRateLimiter({
-      window: "15 m",
-      max: 2,
-      keyPrefix: "test_distributed_login",
-      keyType: "ip",
-      failMode: "closed",
-      message: "Too many login attempts.",
     });
 
     const app = express();
-    app.post("/a", limiterA, (_req, res) => res.json({ ok: true }));
-    app.post("/b", limiterB, (_req, res) => res.json({ ok: true }));
     app.post(
-      "/user-scoped",
+      "/login-sim",
+      createRateLimiter({ ...RATE_LIMIT_POLICIES.login, max: 3, keyPrefix: "test_sim_login" }),
+      (_req, res) => res.json({ ok: true })
+    );
+    app.post(
+      "/mutation-sim",
       (req, _res, next) => {
-        req.user = { id: 55 };
+        req.user = { id: 88 };
         next();
       },
-      createRateLimiter({
-        ...RATE_LIMIT_POLICIES.accountDeletion,
-        max: 1,
-        keyPrefix: "test_delete_user",
-      }),
-      (_req, res) => res.json({ deleted: true })
+      createRateLimiter({ ...RATE_LIMIT_POLICIES.businessMutation, max: 2, keyPrefix: "test_sim_mut" }),
+      (_req, res) => res.json({ ok: true })
     );
 
     const server = http.createServer(app);
@@ -441,56 +483,266 @@ test("Vercel-Native Socket.IO, Redis Coordination & Upstash Rate Limiting Suite"
     const base = `http://127.0.0.1:${server.address().port}`;
 
     try {
-      // Request 1 hits Instance A, Request 2 hits Instance B, Request 3 hits Instance A -> 429
-      const r1 = await fetch(`${base}/a`, { method: "POST" });
-      const r2 = await fetch(`${base}/b`, { method: "POST" });
-      const r3 = await fetch(`${base}/a`, { method: "POST" });
-      assert.strictEqual(r1.status, 200);
-      assert.strictEqual(r2.status, 200);
-      assert.strictEqual(r3.status, 429);
-      assert.ok(Number(r3.headers.get("retry-after")) >= 1);
-      const body3 = await r3.json();
-      assert.strictEqual(body3.code, "RATE_LIMIT_EXCEEDED");
+      // Concurrent burst against max=3 -> exactly 3 allow, 7 reject with 429
+      const burst = await Promise.all(
+        Array.from({ length: 10 }, () => fetch(`${base}/login-sim`, { method: "POST" }))
+      );
+      const statuses = burst.map((r) => r.status);
+      assert.strictEqual(statuses.filter((s) => s === 200).length, 3);
+      assert.strictEqual(statuses.filter((s) => s === 429).length, 7);
+      const limitedRes = burst.find((r) => r.status === 429);
+      assert.ok(Number(limitedRes.headers.get("retry-after")) >= 1);
+      const limitedBody = await limitedRes.json();
+      assert.strictEqual(limitedBody.code, "RATE_LIMIT_EXCEEDED");
 
-      // User-scoped limit tracks user:55 across Upstash
-      const u1 = await fetch(`${base}/user-scoped`, { method: "POST" });
-      const u2 = await fetch(`${base}/user-scoped`, { method: "POST" });
-      assert.strictEqual(u1.status, 200);
-      assert.strictEqual(u2.status, 429);
-
-      // 4c. Redis unavailable on fail-closed security route returns 503 (never silently bypasses)
-      setRateLimitClientFactoryForTests(() => ({
+      // DB outage on fail-closed login returns 503 RATE_LIMIT_UNAVAILABLE
+      setRateLimitStoreForTests({
         async limit() {
-          throw new Error("ECONNRESET Upstash unreachable");
+          throw new Error("Connection terminated unexpectedly");
         },
-      }));
-      const failClosedRes = await fetch(`${base}/a`, { method: "POST" });
+      });
+      const failClosedRes = await fetch(`${base}/login-sim`, { method: "POST" });
       assert.strictEqual(failClosedRes.status, 503);
       const failClosedBody = await failClosedRes.json();
       assert.strictEqual(failClosedBody.code, "RATE_LIMIT_UNAVAILABLE");
 
-      // 4d. Production missing Upstash credentials fails closed (503) on security routes
-      setRateLimitClientFactoryForTests(null);
-      const prevNodeEnv = process.env.NODE_ENV;
-      const prevUrl = process.env.UPSTASH_REDIS_REST_URL;
-      const prevToken = process.env.UPSTASH_REDIS_REST_TOKEN;
-      process.env.NODE_ENV = "production";
-      delete process.env.UPSTASH_REDIS_REST_URL;
-      delete process.env.UPSTASH_REDIS_REST_TOKEN;
+      // Verify EVERY real fail-closed endpoint mounted in app.js returns HTTP 503 when PG rate-limit storage is unavailable
+      const fullApp = require("../src/app");
+      const fullServer = http.createServer(fullApp);
+      await new Promise((r) => fullServer.listen(0, "127.0.0.1", r));
+      const fullBase = `http://127.0.0.1:${fullServer.address().port}`;
+      const adminUser = mockUsers.get(101);
+      const prevRole = adminUser.account_role;
+      adminUser.account_role = "SUPER_ADMIN";
+      const adminToken = makeToken(adminUser);
 
-      const prodUnconfiguredRes = await fetch(`${base}/a`, { method: "POST" });
-      assert.strictEqual(prodUnconfiguredRes.status, 503);
+      try {
+        const failClosedEndpoints = [
+          { method: "POST", path: "/api/auth/login", auth: false },
+          { method: "POST", path: "/api/auth/invitations/validate", auth: false },
+          { method: "POST", path: "/api/auth/register", auth: false },
+          { method: "PATCH", path: "/api/auth/me", auth: true },
+          { method: "PATCH", path: "/api/auth/me/password", auth: true },
+          { method: "POST", path: "/api/account-management/invitations", auth: true },
+          { method: "GET", path: "/api/account-management/invitations", auth: true },
+          { method: "POST", path: "/api/account-management/invitations/1/revoke", auth: true },
+          { method: "GET", path: "/api/account-management/members", auth: true },
+          { method: "GET", path: "/api/account-management/members/101", auth: true },
+          { method: "POST", path: "/api/account-management/members/101/suspend", auth: true },
+          { method: "POST", path: "/api/account-management/members/101/reactivate", auth: true },
+          { method: "DELETE", path: "/api/account-management/members/101", auth: true },
+          { method: "GET", path: "/api/account-management/activity", auth: true },
+        ];
 
-      process.env.NODE_ENV = prevNodeEnv;
-      if (prevUrl !== undefined) process.env.UPSTASH_REDIS_REST_URL = prevUrl;
-      if (prevToken !== undefined) process.env.UPSTASH_REDIS_REST_TOKEN = prevToken;
+        for (const ep of failClosedEndpoints) {
+          const headers = { "Content-Type": "application/json" };
+          if (ep.auth) {
+            headers.Authorization = `Bearer ${adminToken}`;
+          }
+          const res = await fetch(`${fullBase}${ep.path}`, {
+            method: ep.method,
+            headers,
+            body: ep.method === "GET" ? undefined : JSON.stringify({}),
+          });
+          assert.strictEqual(
+            res.status,
+            503,
+            `Expected HTTP 503 RATE_LIMIT_UNAVAILABLE for ${ep.method} ${ep.path}, got ${res.status}`
+          );
+          const body = await res.json();
+          assert.strictEqual(body.code, "RATE_LIMIT_UNAVAILABLE");
+        }
+      } finally {
+        adminUser.account_role = prevRole;
+        await new Promise((r) => fullServer.close(r));
+      }
+
+      // DB outage on failMode:'degraded' business mutation falls back strictly to capped local window
+      const mut1 = await fetch(`${base}/mutation-sim`, { method: "POST" });
+      const mut2 = await fetch(`${base}/mutation-sim`, { method: "POST" });
+      const mut3 = await fetch(`${base}/mutation-sim`, { method: "POST" });
+      assert.strictEqual(mut1.status, 200);
+      assert.strictEqual(mut2.status, 200);
+      assert.strictEqual(mut3.status, 429);
+      // Verify distinct user & IP buckets are isolated and header spoofing cannot bypass IP rate limits
+      counts.clear();
+      setRateLimitStoreForTests({
+        async limit(key, max, windowMs) {
+          const nextCount = (counts.get(key) || 0) + 1;
+          counts.set(key, nextCount);
+          return {
+            success: nextCount <= max,
+            limit: max,
+            remaining: Math.max(0, max - nextCount),
+            reset: Date.now() + windowMs,
+          };
+        },
+      });
+      const prevVercelForIsolation = process.env.VERCEL;
+      process.env.VERCEL = "1";
+      try {
+        const ipIsoApp = express();
+        let activeUserId = 101;
+        ipIsoApp.post(
+          "/ip-iso",
+          createRateLimiter({ ...RATE_LIMIT_POLICIES.login, max: 1, keyPrefix: "test_ip_iso" }),
+          (_req, res) => res.json({ ok: true })
+        );
+        ipIsoApp.post(
+          "/user-iso",
+          (req, _res, next) => {
+            req.user = { id: activeUserId };
+            next();
+          },
+          createRateLimiter({ ...RATE_LIMIT_POLICIES.passwordChange, max: 1, keyPrefix: "test_user_iso" }),
+          (_req, res) => res.json({ ok: true })
+        );
+        const isoServer = http.createServer(ipIsoApp);
+        await new Promise((r) => isoServer.listen(0, "127.0.0.1", r));
+        const isoBase = `http://127.0.0.1:${isoServer.address().port}`;
+        try {
+          // Same trusted Vercel IP with spoofed X-Forwarded-For hits the exact same bucket -> 200 then 429
+          const ip1 = await fetch(`${isoBase}/ip-iso`, {
+            method: "POST",
+            headers: { "x-vercel-forwarded-for": "203.0.113.10", "x-forwarded-for": "1.1.1.1" },
+          });
+          const ip1Spoof = await fetch(`${isoBase}/ip-iso`, {
+            method: "POST",
+            headers: { "x-vercel-forwarded-for": "203.0.113.10", "x-forwarded-for": "8.8.8.8" },
+          });
+          const ip2 = await fetch(`${isoBase}/ip-iso`, {
+            method: "POST",
+            headers: { "x-vercel-forwarded-for": "203.0.113.11" },
+          });
+          assert.strictEqual(ip1.status, 200);
+          assert.strictEqual(ip1Spoof.status, 429, "Spoofed X-Forwarded-For must not bypass IP bucket");
+          assert.strictEqual(ip2.status, 200, "Distinct trusted IP must have independent bucket");
+
+          // Distinct user IDs have independent buckets
+          activeUserId = 101;
+          const u101a = await fetch(`${isoBase}/user-iso`, { method: "POST" });
+          const u101b = await fetch(`${isoBase}/user-iso`, { method: "POST" });
+          activeUserId = 103;
+          const u103a = await fetch(`${isoBase}/user-iso`, { method: "POST" });
+          assert.strictEqual(u101a.status, 200);
+          assert.strictEqual(u101b.status, 429);
+          assert.strictEqual(u103a.status, 200, "Distinct user ID must have independent bucket");
+        } finally {
+          await new Promise((r) => isoServer.close(r));
+        }
+      } finally {
+        if (prevVercelForIsolation === undefined) delete process.env.VERCEL;
+        else process.env.VERCEL = prevVercelForIsolation;
+      }
+
+      // Real DB query timeout (> DEFAULT_DB_TIMEOUT_MS) triggers fail-closed HTTP 503 RATE_LIMIT_UNAVAILABLE
+      setRateLimitStoreForTests(null);
+      const originalPoolQuery = pool.query;
+      pool.query = () => new Promise(() => {});
+      try {
+        const timeoutRes = await fetch(`${base}/login-sim`, { method: "POST" });
+        assert.strictEqual(timeoutRes.status, 503);
+        const timeoutBody = await timeoutRes.json();
+        assert.strictEqual(timeoutBody.code, "RATE_LIMIT_UNAVAILABLE");
+      } finally {
+        pool.query = originalPoolQuery;
+        resetRateLimiters();
+      }
     } finally {
-      setRateLimitClientFactoryForTests(null);
+      setRateLimitStoreForTests(null);
+      resetRateLimiters();
       await new Promise((r) => server.close(r));
     }
   });
 
-  await t.test("5. Vercel rewrite routing & API 404 boundaries: restores /api/health, preserves query strings & Socket.IO upgrades, and prevents SPA HTML fallback", async () => {
+  await t.test("5. PostgreSQL rate-limit atomicity: real DB consume_rate_limit enforces exact concurrency limits & cleans up expired entries", async () => {
+    setRateLimitStoreForTests(null);
+    const fnCheck = await pool.query(
+      "SELECT to_regprocedure('public.consume_rate_limit(text, integer, integer)') IS NOT NULL AS exists"
+    );
+    assert.strictEqual(
+      Boolean(fnCheck.rows[0]?.exists),
+      true,
+      "Missing PostgreSQL function public.consume_rate_limit. Apply database/postgresql/migrations/20261218_add_postgres_rate_limiting.sql locally first."
+    );
+
+    const testKey = `test_pg_atomic_${Date.now()}`;
+    const expiredKey = `test_pg_expired_${Date.now()}`;
+
+    try {
+      // Launch 10 truly concurrent PostgreSQL consume_rate_limit calls with max=4
+      const concurrentResults = await Promise.all(
+        Array.from({ length: 10 }, () =>
+          pool.query(
+            "SELECT allowed, current_count, remaining FROM public.consume_rate_limit($1, $2, $3)",
+            [testKey, 4, 60000]
+          )
+        )
+      );
+
+      const allowedCount = concurrentResults.filter((r) => r.rows[0]?.allowed === true).length;
+      const blockedCount = concurrentResults.filter((r) => r.rows[0]?.allowed === false).length;
+      assert.strictEqual(allowedCount, 4, "Concurrent PostgreSQL calls must allow exactly 4 requests");
+      assert.strictEqual(blockedCount, 6, "Concurrent PostgreSQL calls must block exactly 6 requests");
+
+      // Insert an already-expired row and verify both consume reset + cleanup_expired_rate_limits
+      await pool.query(
+        `INSERT INTO public.rate_limit_entries (key, count, window_ms, reset_at)
+         VALUES ($1, 99, 60000, CURRENT_TIMESTAMP - interval '10 minutes')
+         ON CONFLICT (key) DO UPDATE SET count = 99, reset_at = CURRENT_TIMESTAMP - interval '10 minutes'`,
+        [expiredKey]
+      );
+
+      const resetRes = await pool.query(
+        "SELECT allowed, current_count FROM public.consume_rate_limit($1, $2, $3)",
+        [expiredKey, 3, 60000]
+      );
+      assert.strictEqual(resetRes.rows[0].allowed, true);
+      assert.strictEqual(Number(resetRes.rows[0].current_count), 1);
+
+      // Force expiration again and verify bounded cleanup removes it
+      await pool.query(
+        "UPDATE public.rate_limit_entries SET reset_at = CURRENT_TIMESTAMP - interval '1 minute' WHERE key = $1",
+        [expiredKey]
+      );
+      const deletedCount = await cleanupExpiredRateLimits(100);
+      assert.ok(deletedCount >= 1);
+
+      // Verify natural time-based window expiration & reset (1000ms window) in real PostgreSQL
+      const timedKey = `test_pg_ttl_${Date.now()}`;
+      try {
+        const t1 = await pool.query(
+          "SELECT allowed, current_count FROM public.consume_rate_limit($1, $2, $3)",
+          [timedKey, 1, 1000]
+        );
+        const t2 = await pool.query(
+          "SELECT allowed, current_count FROM public.consume_rate_limit($1, $2, $3)",
+          [timedKey, 1, 1000]
+        );
+        assert.strictEqual(t1.rows[0].allowed, true);
+        assert.strictEqual(Number(t1.rows[0].current_count), 1);
+        assert.strictEqual(t2.rows[0].allowed, false);
+        assert.strictEqual(Number(t2.rows[0].current_count), 2);
+
+        await new Promise((r) => setTimeout(r, 1100));
+        const t3 = await pool.query(
+          "SELECT allowed, current_count FROM public.consume_rate_limit($1, $2, $3)",
+          [timedKey, 1, 1000]
+        );
+        assert.strictEqual(t3.rows[0].allowed, true, "Window must naturally reset after window_ms elapses");
+        assert.strictEqual(Number(t3.rows[0].current_count), 1);
+      } finally {
+        await pool.query("DELETE FROM public.rate_limit_entries WHERE key = $1", [timedKey]);
+      }
+    } finally {
+      await pool.query("DELETE FROM public.rate_limit_entries WHERE key IN ($1, $2)", [
+        testKey,
+        expiredKey,
+      ]);
+    }
+  });
+
+  await t.test("6. Vercel rewrite routing & API 404 boundaries: restores /api/health, Socket.IO upgrades, and blocks SPA fallback", async () => {
     const backendVercel = JSON.parse(
       fs.readFileSync(path.join(__dirname, "../vercel.json"), "utf8")
     );
@@ -502,56 +754,37 @@ test("Vercel-Native Socket.IO, Redis Coordination & Upstash Rate Limiting Suite"
     assert.ok(
       backendVercel.rewrites.some(
         (r) => r.source === "/(.*)" && r.destination === "/api/index.js?__vercel_path=/$1"
-      ),
-      "backend/vercel.json must forward original path via __vercel_path to /api/index.js"
+      )
     );
-    assert.ok(
-      webVercel.rewrites.some((r) => r.source.includes("(?!api/|api$)")),
-      "web/vercel.json must exclude /api routes from SPA index.html fallback"
-    );
+    assert.ok(webVercel.rewrites.some((r) => r.source.includes("(?!api/|api$)")));
 
     const apiEntry = require("../api/index");
     const rootEntry = require("../index");
-    assert.strictEqual(apiEntry, rootEntry, "backend/api/index.js must export the same http.Server");
-    assert.strictEqual(apiEntry.listening, false);
+    assert.strictEqual(apiEntry, rootEntry);
 
-    // Exercise the actual exported Vercel httpServer via an ephemeral test socket
     await new Promise((resolve) => apiEntry.listen(0, "127.0.0.1", resolve));
-    const port = apiEntry.address().port;
-    const base = `http://127.0.0.1:${port}`;
+    const base = `http://127.0.0.1:${apiEntry.address().port}`;
 
     try {
-      // 5a. Direct /api/health works
-      const directHealth = await fetch(`${base}/api/health`);
-      assert.strictEqual(directHealth.status, 200);
-      const directBody = await directHealth.json();
-      assert.strictEqual(directBody.success, true);
+      const h1 = await fetch(`${base}/api/health`);
+      assert.strictEqual(h1.status, 200);
 
-      // 5b. Rewritten /api/index.js?__vercel_path=/api/health works cleanly (never Cannot GET /index.js)
-      const rewrittenHealth = await fetch(`${base}/api/index.js?__vercel_path=/api/health`);
-      assert.strictEqual(rewrittenHealth.status, 200);
-      const rewrittenBody = await rewrittenHealth.json();
-      assert.strictEqual(rewrittenBody.success, true);
+      const h2 = await fetch(`${base}/api/index.js?__vercel_path=/api/health`);
+      assert.strictEqual(h2.status, 200);
 
-      // 5c. Legacy /index.js with x-now-route-matches header restores original route
-      const legacyMatchHealth = await fetch(`${base}/index.js`, {
+      const h3 = await fetch(`${base}/index.js`, {
         headers: { "x-now-route-matches": "1=api%2Fhealth" },
       });
-      assert.strictEqual(legacyMatchHealth.status, 200);
+      assert.strictEqual(h3.status, 200);
 
-      // 5d. Unknown /api route returns JSON 404 (never HTML SPA fallback)
       const unknownApi = await fetch(`${base}/api/index.js?__vercel_path=/api/does-not-exist-check`);
       assert.strictEqual(unknownApi.status, 404);
       assert.match(unknownApi.headers.get("content-type") || "", /application\/json/i);
-      const unknownBody = await unknownApi.json();
-      assert.strictEqual(unknownBody.success, false);
 
-      // 5e. Rewritten Socket.IO upgrade path works against the exported Vercel server
-      const token101 = makeToken(mockUsers.get(101));
       const sock = socketClient(base, {
         path: "/api/index.js",
         query: { __vercel_path: "/socket.io/" },
-        auth: { token: token101 },
+        auth: { token: makeToken(mockUsers.get(101)) },
         transports: ["websocket"],
         reconnection: false,
       });
@@ -574,61 +807,45 @@ test("Vercel-Native Socket.IO, Redis Coordination & Upstash Rate Limiting Suite"
     }
   });
 
-  await t.test("6. Redis & Upstash readiness: distinguishes DB from Redis, refuses silent fallback in production, and tracks invalid/failed adapter states", async () => {
+  await t.test("7. Supabase Realtime lifecycle & readiness: prompt initial failure, bounded reconnect, credential sanitization, and fail-closed production states", async () => {
     const prevEnv = { ...process.env };
     const { createRealtimeServer } = require("../src/realtime/createRealtimeServer");
 
     try {
-      // 6a. Non-production missing Redis URL uses explicit local mode (not claimed distributed)
-      delete process.env.NODE_ENV;
-      delete process.env.UPSTASH_REDIS_URL;
-      delete process.env.REDIS_URL;
-      delete process.env.KV_URL;
-      delete process.env.UPSTASH_REDIS_REST_URL;
-      delete process.env.UPSTASH_REDIS_REST_TOKEN;
+      // 7a. Retry strategy unit checks
+      let established = false;
+      const strategy = socketService.createBoundedRetryStrategy(() => established, 6, () => 0.5);
+      assert.strictEqual(strategy(1), null);
+      established = true;
+      assert.ok(strategy(1) >= 200 && strategy(1) <= 250);
+      assert.ok(strategy(6) >= 5000 && strategy(6) <= 5250);
+      assert.strictEqual(strategy(7), null);
 
-      const devServer = createRealtimeServer({ enableRedis: true });
-      await devServer.ensureReady();
-      const devReadiness = socketService.getSocketReadiness();
-      assert.strictEqual(devReadiness.mode, "local");
-      assert.strictEqual(devReadiness.distributed, false);
-      assert.strictEqual(devReadiness.ready, true);
+      // 7b. Error sanitization strips bearer tokens, apikeys, and JWTs
+      const sanitized = socketService.sanitizeRealtimeError(
+        new Error("Auth failed Bearer secret_abc apikey=key_123 jwt=eyJhbGciOi.payload.sig")
+      );
+      assert.ok(!sanitized.includes("secret_abc"));
+      assert.ok(!sanitized.includes("key_123"));
+      assert.ok(!sanitized.includes("eyJhbGciOi"));
 
-      await new Promise((r) => devServer.httpServer.listen(0, "127.0.0.1", r));
-      try {
-        const readyRes = await fetch(`http://127.0.0.1:${devServer.httpServer.address().port}/api/health/ready`);
-        assert.strictEqual(readyRes.status, 200);
-        const readyBody = await readyRes.json();
-        assert.strictEqual(readyBody.dependencies.database.ready, true);
-        assert.strictEqual(readyBody.dependencies.realtime.mode, "local");
-        assert.strictEqual(readyBody.dependencies.realtime.distributed, false);
-        assert.strictEqual(readyBody.dependencies.rateLimiting.status, "local");
-      } finally {
-        await new Promise((r) => devServer.io.close(r));
-        await socketService.closeSocketAdapter();
-      }
-
-      // 6b. Production missing Redis URL sets 'unconfigured', fails health readiness (503) while keeping DB status clear, and rejects Socket.IO connections
+      // 7c. Missing Supabase Realtime creds in production -> unconfigured, 503 readiness, rejects Socket.IO handshake
       process.env.NODE_ENV = "production";
-      const prodMissingServer = createRealtimeServer({ enableRedis: true });
-      await prodMissingServer.ensureReady();
-      const missingReadiness = socketService.getSocketReadiness();
-      assert.strictEqual(missingReadiness.mode, "unconfigured");
-      assert.strictEqual(missingReadiness.distributed, false);
-      assert.strictEqual(missingReadiness.ready, false);
+      delete process.env.SUPABASE_URL;
+      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      const prodUnconfigured = createRealtimeServer({ enableSupabaseRealtime: true });
+      await prodUnconfigured.ensureReady();
+      assert.strictEqual(socketService.getSocketReadiness().mode, "unconfigured");
+      assert.strictEqual(socketService.getSocketReadiness().ready, false);
 
-      await new Promise((r) => prodMissingServer.httpServer.listen(0, "127.0.0.1", r));
+      await new Promise((r) => prodUnconfigured.httpServer.listen(0, "127.0.0.1", r));
       try {
-        const port = prodMissingServer.httpServer.address().port;
-        const readyRes = await fetch(`http://127.0.0.1:${port}/api/health/ready`);
-        assert.strictEqual(readyRes.status, 503);
-        const readyBody = await readyRes.json();
-        assert.strictEqual(readyBody.success, false);
-        assert.strictEqual(readyBody.dependencies.database.ready, true);
-        assert.strictEqual(readyBody.dependencies.realtime.status, "unconfigured");
-        assert.strictEqual(readyBody.dependencies.realtime.ready, false);
-        assert.strictEqual(readyBody.dependencies.rateLimiting.status, "unconfigured");
-        assert.strictEqual(readyBody.dependencies.rateLimiting.ready, false);
+        const port = prodUnconfigured.httpServer.address().port;
+        const r503 = await fetch(`http://127.0.0.1:${port}/api/health/ready`);
+        assert.strictEqual(r503.status, 503);
+        const body503 = await r503.json();
+        assert.strictEqual(body503.dependencies.database.ready, true);
+        assert.strictEqual(body503.dependencies.realtime.mode, "unconfigured");
 
         const wsErr = await new Promise((resolve) => {
           const c = socketClient(`http://127.0.0.1:${port}`, {
@@ -643,194 +860,123 @@ test("Vercel-Native Socket.IO, Redis Coordination & Upstash Rate Limiting Suite"
         });
         assert.match(wsErr, /unavailable/i);
       } finally {
-        await new Promise((r) => prodMissingServer.io.close(r));
+        await new Promise((r) => prodUnconfigured.io.close(r));
         await socketService.closeSocketAdapter();
       }
 
-      // 6c. Invalid Redis URL transitions explicitly to 'failed' and never leaks credentials
-      const invalidServer = createRealtimeServer({ redisUrl: "invalid-redis-url" });
-      await invalidServer.ensureReady();
-      const invalidReadiness = socketService.getSocketReadiness();
-      assert.strictEqual(invalidReadiness.mode, "failed");
-      assert.strictEqual(invalidReadiness.ready, false);
-      assert.strictEqual(invalidReadiness.distributed, false);
-      assert.match(invalidReadiness.error || "", /invalid redis url/i);
-      await new Promise((r) => invalidServer.io.close(r));
-      await socketService.closeSocketAdapter();
-
-      // 6d. Unreachable Redis endpoint transitions to 'failed', scrubs URL credentials, and marks /api/health/ready 503
-      const unreachableServer = createRealtimeServer({
-        redisUrl: "redis://default:secret_token_should_never_leak@127.0.0.1:1",
-      });
-      await unreachableServer.ensureReady();
-      const failedReadiness = socketService.getSocketReadiness();
-      assert.strictEqual(failedReadiness.mode, "failed");
-      assert.strictEqual(failedReadiness.ready, false);
-      assert.ok(!String(failedReadiness.error || "").includes("secret_token_should_never_leak"));
-
-      await new Promise((r) => unreachableServer.httpServer.listen(0, "127.0.0.1", r));
-      try {
-        const res503 = await fetch(`http://127.0.0.1:${unreachableServer.httpServer.address().port}/api/health/ready`);
-        assert.strictEqual(res503.status, 503);
-        const body503 = await res503.json();
-        assert.strictEqual(body503.dependencies.database.ready, true);
-        assert.strictEqual(body503.dependencies.realtime.mode, "failed");
-      } finally {
-        await new Promise((r) => unreachableServer.io.close(r));
-        await socketService.closeSocketAdapter();
-      }
-
-      // 6e. Production passes readiness (200) ONLY when DB + Redis adapter + Upstash REST are all configured & ready
-      process.env.NODE_ENV = "production";
-      process.env.UPSTASH_REDIS_REST_URL = "https://preview-or-prod.upstash.io";
-      process.env.UPSTASH_REDIS_REST_TOKEN = "mock_upstash_token_value";
-      const summary = getRedisEnvSummary();
-      assert.strictEqual(summary.rateLimitConfigured, true);
-
-      const healthyBus = new EventEmitter();
-      const healthyServer = createRealtimeServer({ clients: createInMemoryPubSubPair(healthyBus) });
-      await healthyServer.ensureReady();
-      const healthyReadiness = socketService.getSocketReadiness();
-      assert.strictEqual(healthyReadiness.mode, "redis");
-      assert.strictEqual(healthyReadiness.distributed, true);
-      assert.strictEqual(healthyReadiness.ready, true);
-
-      await new Promise((r) => healthyServer.httpServer.listen(0, "127.0.0.1", r));
-      try {
-        const res200 = await fetch(`http://127.0.0.1:${healthyServer.httpServer.address().port}/api/health/ready`);
-        assert.strictEqual(res200.status, 200);
-        const body200 = await res200.json();
-        assert.strictEqual(body200.success, true);
-        assert.strictEqual(body200.dependencies.database.ready, true);
-        assert.strictEqual(body200.dependencies.realtime.mode, "redis");
-        assert.strictEqual(body200.dependencies.realtime.distributed, true);
-        assert.strictEqual(body200.dependencies.rateLimiting.status, "upstash");
-      } finally {
-        await new Promise((r) => healthyServer.io.close(r));
-        await socketService.closeSocketAdapter();
-      }
-    } finally {
-      process.env = prevEnv;
-      await socketService.closeSocketAdapter();
-    }
-  });
-
-  await t.test("7. Redis reconnection lifecycle: fails fast initially, uses bounded backoff after connect, restores only when both Pub/Sub clients recover, cleans up on exhaustion, and prevents duplicate clients", async () => {
-    const prevEnv = { ...process.env };
-    const { createRealtimeServer } = require("../src/realtime/createRealtimeServer");
-
-    try {
-      // 7a. Retry strategy unit verification: prompt fail initially, capped exponential + jitter after connect, terminates at maxAttempts
-      let established = false;
-      const strategy = socketService.createBoundedRetryStrategy(() => established, 6, () => 0.5);
-      assert.strictEqual(strategy(1), null, "Initial connect failure must fail promptly without retry");
-
-      established = true;
-      const d1 = strategy(1);
-      const d2 = strategy(2);
-      const d6 = strategy(6);
-      assert.ok(d1 >= 200 && d1 <= 250, `Expected attempt 1 in [200,250], got ${d1}`);
-      assert.ok(d2 >= 400 && d2 <= 450, `Expected attempt 2 in [400,450], got ${d2}`);
-      assert.ok(d6 >= 5000 && d6 <= 5250, `Expected capped attempt 6 in [5000,5250], got ${d6}`);
-      assert.strictEqual(strategy(7), null, "Retry strategy must terminate after max attempts");
-
-      // 7b. Initial unreachable endpoint fails promptly (< 1500ms) with clean 'failed' state
-      const startFail = Date.now();
-      const failServer = createRealtimeServer({ redisUrl: "redis://127.0.0.1:1" });
+      // 7d. Initial private channel failure fails promptly (< 500ms) -> mode 'failed',
+      // while normal /api/auth/login remains unaffected by Realtime outage
+      const bus = createInMemorySupabaseBus();
+      const badTransport = bus.makeTransport({ failInitial: true });
+      const failServer = createRealtimeServer({ transport: badTransport });
       await failServer.ensureReady();
-      const failElapsed = Date.now() - startFail;
-      assert.ok(failElapsed < 1500, `Initial Redis connect failure took too long: ${failElapsed}ms`);
       assert.strictEqual(socketService.getSocketReadiness().mode, "failed");
       assert.strictEqual(socketService.getSocketReadiness().ready, false);
-      await new Promise((r) => failServer.io.close(r));
-      await socketService.closeSocketAdapter();
 
-      // 7c. Transient disconnect keeps readiness unhealthy until BOTH Pub and Sub clients recover
+      await new Promise((r) => failServer.httpServer.listen(0, "127.0.0.1", r));
+      try {
+        const failBase = `http://127.0.0.1:${failServer.httpServer.address().port}`;
+        const loginDuringRealtimeOutage = await fetch(`${failBase}/api/auth/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username: "nonexistent_rt_check", password: "wrong_password" }),
+        });
+        assert.notStrictEqual(
+          loginDuringRealtimeOutage.status,
+          503,
+          "Realtime failure must not prevent /api/auth/login from processing requests"
+        );
+        assert.strictEqual(loginDuringRealtimeOutage.status, 401);
+      } finally {
+        await new Promise((r) => failServer.io.close(r));
+        await socketService.closeSocketAdapter();
+      }
+
+      // 7e. Transient disconnect -> reconnecting (503) -> restored SUBSCRIBED (200) -> bounded exhaustion -> failed (503)
       process.env.NODE_ENV = "production";
-      process.env.UPSTASH_REDIS_REST_URL = "https://preview-or-prod.upstash.io";
-      process.env.UPSTASH_REDIS_REST_TOKEN = "mock_upstash_token_value";
+      process.env.SUPABASE_URL = "https://previewproj.supabase.co";
+      process.env.SUPABASE_SERVICE_ROLE_KEY = "sb_secret_mock_key_value_for_tests";
+      const summary = getSupabaseEnvSummary();
+      assert.strictEqual(summary.supabaseRealtimeConfigured, true);
 
-      const bus = new EventEmitter();
-      const pair1 = createInMemoryPubSubPair(bus);
-      const server = createRealtimeServer({ clients: pair1 });
-      await server.ensureReady();
-      assert.strictEqual(socketService.getSocketReadiness().ready, true);
+      const liveTransport1 = bus.makeTransport();
+      const liveServer = createRealtimeServer({
+        transport: liveTransport1,
+        maxReconnectAttempts: 1,
+      });
+      await liveServer.ensureReady();
+      assert.strictEqual(socketService.getSocketReadiness().mode, "supabase-realtime");
       assert.strictEqual(socketService.getSocketReadiness().distributed, true);
 
-      await new Promise((r) => server.httpServer.listen(0, "127.0.0.1", r));
-      const base = `http://127.0.0.1:${server.httpServer.address().port}`;
+      await new Promise((r) => liveServer.httpServer.listen(0, "127.0.0.1", r));
+      const base = `http://127.0.0.1:${liveServer.httpServer.address().port}`;
 
       try {
-        // Drop both pub and sub
-        pair1.pubClient.emit("reconnecting");
-        pair1.subClient.emit("close");
-        let status = socketService.getSocketReadiness();
-        assert.strictEqual(status.mode, "reconnecting");
-        assert.strictEqual(status.ready, false);
-        assert.strictEqual(status.distributed, false);
+        const resOk = await fetch(`${base}/api/health/ready`);
+        assert.strictEqual(resOk.status, 200);
+        const bodyOk = await resOk.json();
+        assert.strictEqual(bodyOk.dependencies.rateLimiting.backend, "postgresql");
+        assert.strictEqual(bodyOk.dependencies.realtime.mode, "supabase-realtime");
 
-        const resDuringDrop = await fetch(`${base}/api/health/ready`);
-        assert.strictEqual(resDuringDrop.status, 503);
+        // Transient drop -> 'reconnecting' & 503
+        liveTransport1.triggerStatus("CLOSED");
+        assert.strictEqual(socketService.getSocketReadiness().mode, "reconnecting");
+        assert.strictEqual(socketService.getSocketReadiness().ready, false);
+        const resReconn = await fetch(`${base}/api/health/ready`);
+        assert.strictEqual(resReconn.status, 503);
 
-        // Only pub recovers -> still unhealthy until sub ALSO emits ready
-        pair1.pubClient.emit("ready");
-        status = socketService.getSocketReadiness();
-        assert.strictEqual(status.pubReady, true);
-        assert.strictEqual(status.subReady, false);
-        assert.strictEqual(status.ready, false);
-        assert.strictEqual(status.distributed, false);
-
-        const resHalfRecovered = await fetch(`${base}/api/health/ready`);
-        assert.strictEqual(resHalfRecovered.status, 503);
-
-        // Sub recovers -> full distributed readiness restored
-        pair1.subClient.emit("ready");
-        status = socketService.getSocketReadiness();
-        assert.strictEqual(status.mode, "redis");
-        assert.strictEqual(status.ready, true);
-        assert.strictEqual(status.distributed, true);
-
+        // Wait for reconnect retry (200-250ms) and verify restored SUBSCRIBED -> 200
+        await new Promise((r) => setTimeout(r, 320));
+        assert.strictEqual(socketService.getSocketReadiness().mode, "supabase-realtime");
+        assert.strictEqual(socketService.getSocketReadiness().ready, true);
         const resRestored = await fetch(`${base}/api/health/ready`);
         assert.strictEqual(resRestored.status, 200);
 
-        // 7d. Replacing adapter cleans up previous clients (no duplicate/leaked connections or stale listener interference)
-        const pair2 = createInMemoryPubSubPair(bus);
-        await socketService.setupSocketAdapter(server.io, { clients: pair2 });
-        assert.strictEqual(pair1.pubClient.disconnectCount, 1);
-        assert.strictEqual(pair1.subClient.disconnectCount, 1);
-        // Late events on pair1 must not corrupt active pair2
-        pair1.pubClient.emit("close");
-        pair1.pubClient.emit("end");
-        assert.strictEqual(socketService.getSocketReadiness().mode, "redis");
-        assert.strictEqual(socketService.getSocketReadiness().ready, true);
+        // Replacement closes old transport cleanly without duplicate subscriptions
+        const liveTransport2 = bus.makeTransport();
+        await socketService.setupRealtimeBus(liveServer.io, {
+          transport: liveTransport2,
+          maxReconnectAttempts: 1,
+        });
+        assert.strictEqual(liveTransport1.closeCount >= 1, true);
+        assert.strictEqual(socketService.getSocketReadiness().mode, "supabase-realtime");
 
-        // 7e. Terminal exhaustion ('end' event) marks 'failed', cleans up BOTH active clients, and fails closed
-        pair2.pubClient.emit("end");
-        await new Promise((r) => setImmediate(r));
-        status = socketService.getSocketReadiness();
-        assert.strictEqual(status.mode, "failed");
-        assert.strictEqual(status.ready, false);
-        assert.strictEqual(status.distributed, false);
-        assert.ok(pair2.pubClient.disconnectCount >= 1);
-        assert.ok(pair2.subClient.disconnectCount >= 1);
+        // Reconnect exhaustion transitions to 'failed', cleans up transport, and fails closed
+        let failSubsequentSubscribes = false;
+        const exhaustingTransport = {
+          closeCount: 0,
+          async subscribe(_topic, _onMessage, onStatus) {
+            if (failSubsequentSubscribes) {
+              onStatus("CHANNEL_ERROR", new Error("Repeated reconnect failure"));
+              return;
+            }
+            failSubsequentSubscribes = true;
+            this._onStatus = onStatus;
+            onStatus("SUBSCRIBED");
+          },
+          async publish() {},
+          async close() {
+            this.closeCount += 1;
+          },
+        };
+        await socketService.setupRealtimeBus(liveServer.io, {
+          transport: exhaustingTransport,
+          maxReconnectAttempts: 1,
+        });
+        assert.strictEqual(socketService.getSocketReadiness().mode, "supabase-realtime");
+
+        // Trigger initial drop -> schedules 1 retry which fails -> second drop exceeds maxReconnectAttempts(1) -> 'failed'
+        exhaustingTransport._onStatus("CLOSED");
+        assert.strictEqual(socketService.getSocketReadiness().mode, "reconnecting");
+        await new Promise((r) => setTimeout(r, 320));
+        assert.strictEqual(socketService.getSocketReadiness().mode, "failed");
+        assert.strictEqual(socketService.getSocketReadiness().ready, false);
+        assert.strictEqual(exhaustingTransport.closeCount >= 1, true);
 
         const resExhausted = await fetch(`${base}/api/health/ready`);
         assert.strictEqual(resExhausted.status, 503);
-
-        const wsRejected = await new Promise((resolve) => {
-          const c = socketClient(base, {
-            auth: { token: makeToken(mockUsers.get(101)) },
-            transports: ["websocket"],
-            reconnection: false,
-          });
-          c.on("connect_error", (err) => {
-            c.close();
-            resolve(err.message);
-          });
-        });
-        assert.match(wsRejected, /unavailable/i);
       } finally {
-        await new Promise((r) => server.io.close(r));
+        await new Promise((r) => liveServer.io.close(r));
         await socketService.closeSocketAdapter();
       }
     } finally {

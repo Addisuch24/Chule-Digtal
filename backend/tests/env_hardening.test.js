@@ -1,21 +1,28 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { validateEnv, getJwtSecret, getCorsOrigin, KNOWN_PLACEHOLDER_SECRET } = require("../src/config/env");
+const {
+  validateEnv,
+  getJwtSecret,
+  getCorsOrigin,
+  getSupabaseEnvSummary,
+  KNOWN_PLACEHOLDER_SECRET,
+} = require("../src/config/env");
 
 test("Environment & Production Hardening Suite", async (t) => {
   const originalEnv = { ...process.env };
 
   t.afterEach(() => {
-    // Restore original environment after each test
     process.env = { ...originalEnv };
   });
 
-  await t.test("1. Development mode allows fallback JWT secret without throwing", () => {
+  await t.test("1. Development mode allows fallback JWT secret without requiring cloud Supabase creds", () => {
     delete process.env.NODE_ENV;
     delete process.env.JWT_SECRET;
     delete process.env.CORS_ORIGIN;
     delete process.env.DATABASE_URL;
     delete process.env.SUPABASE_DB_URL;
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
 
     assert.doesNotThrow(() => validateEnv());
     assert.equal(getJwtSecret(), KNOWN_PLACEHOLDER_SECRET);
@@ -29,6 +36,8 @@ test("Environment & Production Hardening Suite", async (t) => {
     process.env.DB_USER = "root";
     process.env.DB_NAME = "chule_db";
     process.env.CORS_ORIGIN = "https://app.chuledigital.com";
+    process.env.SUPABASE_URL = "https://exampleproj.supabase.co";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "sb_secret_example_service_role_key_valid";
 
     assert.throws(
       () => validateEnv(),
@@ -43,6 +52,8 @@ test("Environment & Production Hardening Suite", async (t) => {
     process.env.DB_USER = "root";
     process.env.DB_NAME = "chule_db";
     process.env.CORS_ORIGIN = "https://app.chuledigital.com";
+    process.env.SUPABASE_URL = "https://exampleproj.supabase.co";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "sb_secret_example_service_role_key_valid";
 
     assert.throws(
       () => validateEnv(),
@@ -57,6 +68,8 @@ test("Environment & Production Hardening Suite", async (t) => {
     process.env.DB_USER = "root";
     process.env.DB_NAME = "chule_db";
     process.env.CORS_ORIGIN = "https://app.chuledigital.com";
+    process.env.SUPABASE_URL = "https://exampleproj.supabase.co";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "sb_secret_example_service_role_key_valid";
 
     assert.throws(
       () => validateEnv(),
@@ -71,6 +84,8 @@ test("Environment & Production Hardening Suite", async (t) => {
     process.env.DB_USER = "root";
     process.env.DB_NAME = "chule_db";
     process.env.CORS_ORIGIN = "*";
+    process.env.SUPABASE_URL = "https://exampleproj.supabase.co";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "sb_secret_example_service_role_key_valid";
 
     assert.throws(
       () => validateEnv(),
@@ -78,7 +93,7 @@ test("Environment & Production Hardening Suite", async (t) => {
     );
   });
 
-  await t.test("6. Production mode passes validation with secure configuration", () => {
+  await t.test("6. Production mode passes validation with secure DB + Supabase configuration", () => {
     process.env.NODE_ENV = "production";
     const secureSecret = "c5a939f88d2f0d927a3c3e80f948f73e0a2948bb8f2910d65a839d09c2a8b9e1";
     process.env.JWT_SECRET = secureSecret;
@@ -86,15 +101,20 @@ test("Environment & Production Hardening Suite", async (t) => {
     process.env.DB_USER = "chule_prod";
     process.env.DB_NAME = "chule_digita_db";
     process.env.CORS_ORIGIN = "https://app.chuledigital.com, https://admin.chuledigital.com";
+    process.env.SUPABASE_URL = "https://exampleproj.supabase.co";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "sb_secret_example_service_role_key_valid";
 
     assert.doesNotThrow(() => validateEnv());
     assert.equal(getJwtSecret(), secureSecret);
 
     const origins = getCorsOrigin();
     assert.deepEqual(origins, ["https://app.chuledigital.com", "https://admin.chuledigital.com"]);
+    const summary = getSupabaseEnvSummary();
+    assert.equal(summary.databaseConfigured, true);
+    assert.equal(summary.supabaseRealtimeConfigured, true);
   });
 
-  await t.test("7. Production mode passes validation with DATABASE_URL alone", () => {
+  await t.test("7. Production mode passes validation with DATABASE_URL and Supabase Realtime credentials", () => {
     process.env.NODE_ENV = "production";
     process.env.JWT_SECRET = "c5a939f88d2f0d927a3c3e80f948f73e0a2948bb8f2910d65a839d09c2a8b9e1";
     delete process.env.PGHOST;
@@ -105,11 +125,13 @@ test("Environment & Production Hardening Suite", async (t) => {
     delete process.env.DB_NAME;
     process.env.DATABASE_URL = "postgresql://postgres:secret@aws-0-eu-west-2.pooler.supabase.com:6543/postgres";
     process.env.CORS_ORIGIN = "https://app.chuledigital.com";
+    process.env.SUPABASE_URL = "https://exampleproj.supabase.co";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "sb_secret_example_service_role_key_valid";
 
     assert.doesNotThrow(() => validateEnv());
   });
 
-  await t.test("8. Production mode passes validation with SUPABASE_DB_URL alone", () => {
+  await t.test("8. Production mode passes validation with SUPABASE_DB_URL and Supabase Realtime credentials", () => {
     process.env.NODE_ENV = "production";
     process.env.JWT_SECRET = "c5a939f88d2f0d927a3c3e80f948f73e0a2948bb8f2910d65a839d09c2a8b9e1";
     delete process.env.PGHOST;
@@ -121,7 +143,40 @@ test("Environment & Production Hardening Suite", async (t) => {
     delete process.env.DATABASE_URL;
     process.env.SUPABASE_DB_URL = "postgresql://postgres:secret@aws-0-eu-west-2.pooler.supabase.com:6543/postgres";
     process.env.CORS_ORIGIN = "https://app.chuledigital.com";
+    process.env.SUPABASE_URL = "https://exampleproj.supabase.co";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "sb_secret_example_service_role_key_valid";
 
     assert.doesNotThrow(() => validateEnv());
+  });
+
+  await t.test("9. Production mode rejects missing, non-HTTPS, or placeholder SUPABASE_URL", () => {
+    process.env.NODE_ENV = "production";
+    process.env.JWT_SECRET = "c5a939f88d2f0d927a3c3e80f948f73e0a2948bb8f2910d65a839d09c2a8b9e1";
+    process.env.DATABASE_URL = "postgresql://postgres:secret@aws-0-eu-west-2.pooler.supabase.com:6543/postgres";
+    process.env.CORS_ORIGIN = "https://app.chuledigital.com";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "sb_secret_example_service_role_key_valid";
+
+    delete process.env.SUPABASE_URL;
+    assert.throws(() => validateEnv(), /SUPABASE_URL is required in production/);
+
+    process.env.SUPABASE_URL = "http://insecure.supabase.co";
+    assert.throws(() => validateEnv(), /SUPABASE_URL must use https:\/\//);
+
+    process.env.SUPABASE_URL = "https://your-project-ref.supabase.co";
+    assert.throws(() => validateEnv(), /SUPABASE_URL is required in production/);
+  });
+
+  await t.test("10. Production mode rejects missing or placeholder SUPABASE_SERVICE_ROLE_KEY", () => {
+    process.env.NODE_ENV = "production";
+    process.env.JWT_SECRET = "c5a939f88d2f0d927a3c3e80f948f73e0a2948bb8f2910d65a839d09c2a8b9e1";
+    process.env.DATABASE_URL = "postgresql://postgres:secret@aws-0-eu-west-2.pooler.supabase.com:6543/postgres";
+    process.env.CORS_ORIGIN = "https://app.chuledigital.com";
+    process.env.SUPABASE_URL = "https://exampleproj.supabase.co";
+
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    assert.throws(() => validateEnv(), /SUPABASE_SERVICE_ROLE_KEY is required in production/);
+
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "replace_with_your_supabase_service_role_key";
+    assert.throws(() => validateEnv(), /SUPABASE_SERVICE_ROLE_KEY is required in production/);
   });
 });
