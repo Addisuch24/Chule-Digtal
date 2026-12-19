@@ -1,7 +1,6 @@
 import axios from "axios";
 
 const PROD_API_URL = "https://chule-digita-backend.vercel.app/api";
-const DEV_API_URL = "http://localhost:5000/api";
 
 export function normalizeApiUrl(url) {
   if (!url) return "";
@@ -10,10 +9,17 @@ export function normalizeApiUrl(url) {
 }
 
 export function getApiBaseUrl() {
+  if (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.PROD) {
+    const prodEnvUrl = (import.meta.env.VITE_API_URL || "").trim();
+    if (prodEnvUrl && !/^(https?:\/\/)?(localhost|127\.0\.0\.1)(:\d+)?/i.test(prodEnvUrl)) {
+      return normalizeApiUrl(prodEnvUrl);
+    }
+    return PROD_API_URL;
+  }
+
   const metaEnv = (typeof import.meta !== "undefined" && import.meta.env) || {};
   const envUrl = (metaEnv.VITE_API_URL || "").trim();
 
-  // If running in a browser on a non-localhost host, protect against localhost leaks
   const isBrowser = typeof window !== "undefined" && Boolean(window.location?.hostname);
   const isRemoteHost =
     isBrowser &&
@@ -28,12 +34,7 @@ export function getApiBaseUrl() {
     return normalizeApiUrl(envUrl);
   }
 
-  // Safe fallback based on Vite build mode
-  if (metaEnv.PROD) {
-    return PROD_API_URL;
-  }
-
-  return DEV_API_URL;
+  return "http://localhost:5000/api";
 }
 
 const api = axios.create({

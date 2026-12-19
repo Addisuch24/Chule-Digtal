@@ -5,4 +5,5 @@
     <exclude domain="file" path="datastore/" />
     <exclude domain="sharedpref" path="chule_session_pref.xml" />
     <exclude domain="sharedpref" path="chule_device_prefs.xml" />
+    <exclude domain="sharedpref" path="chule_network_prefs.xml" />
 </full-backup-content>

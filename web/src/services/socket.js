@@ -1,11 +1,25 @@
 import { io } from "socket.io-client";
 
 const PROD_SOCKET_URL = "https://chule-digita-backend.vercel.app";
-const DEV_SOCKET_URL = "http://localhost:5000";
 
 const metaEnv = (typeof import.meta !== "undefined" && import.meta.env) || {};
 
 export function getSocketUrl() {
+  if (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.PROD) {
+    const prodSocketUrl = (import.meta.env.VITE_SOCKET_URL || "").trim();
+    if (prodSocketUrl && !/^(https?:\/\/)?(localhost|127\.0\.0\.1)(:\d+)?/i.test(prodSocketUrl)) {
+      return prodSocketUrl.replace(/\/+$/, "");
+    }
+    const prodApiUrl = (import.meta.env.VITE_API_URL || "").trim();
+    if (prodApiUrl) {
+      const derived = prodApiUrl.replace(/\/api\/?$/, "").replace(/\/+$/, "");
+      if (derived && !/^(https?:\/\/)?(localhost|127\.0\.0\.1)(:\d+)?/i.test(derived)) {
+        return derived;
+      }
+    }
+    return PROD_SOCKET_URL;
+  }
+
   const envSocketUrl = (metaEnv.VITE_SOCKET_URL || "").trim();
   const envApiUrl = (metaEnv.VITE_API_URL || "").trim();
 
@@ -31,17 +45,18 @@ export function getSocketUrl() {
     return derived;
   }
 
-  if (metaEnv.PROD) {
-    return PROD_SOCKET_URL;
-  }
-
-  return DEV_SOCKET_URL;
+  return "http://localhost:5000";
 }
 
 export function isVercelServerlessUrl(url) {
   if (!url) return false;
   try {
-    const parsed = new URL(url, typeof window !== "undefined" ? window.location?.origin : "http://localhost");
+    const parsed = new URL(
+      url,
+      typeof window !== "undefined" && window.location?.origin
+        ? window.location.origin
+        : "https://chule-digtal.vercel.app"
+    );
     return parsed.hostname.endsWith(".vercel.app");
   } catch {
     return false;

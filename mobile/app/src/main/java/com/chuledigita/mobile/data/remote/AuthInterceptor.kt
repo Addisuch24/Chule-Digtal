@@ -28,22 +28,42 @@ class AuthInterceptor(private val sessionRepository: SessionRepository) : Interc
         }
     }
 
+    companion object {
+        internal fun resolveTargetUrl(
+            originalUrl: okhttp3.HttpUrl,
+            isDebug: Boolean = BuildConfig.DEBUG,
+            enforceHttps: Boolean = BuildConfig.ENFORCE_HTTPS,
+            effectiveBaseUrl: String = ApiConfig.getEffectiveBaseUrl(
+                isDebug = isDebug,
+                enforceHttps = enforceHttps
+            )
+        ): okhttp3.HttpUrl {
+            // In Release builds, never allow runtime base-URL redirection away from original HTTPS Production URL
+            if (!isDebug || enforceHttps) {
+                return originalUrl
+            }
+            return runCatching {
+                val configuredUrl = effectiveBaseUrl.toHttpUrlOrNull()
+                if (configuredUrl != null &&
+                    (originalUrl.host != configuredUrl.host || originalUrl.port != configuredUrl.port)
+                ) {
+                    originalUrl.newBuilder()
+                        .scheme(configuredUrl.scheme)
+                        .host(configuredUrl.host)
+                        .port(configuredUrl.port)
+                        .build()
+                } else {
+                    originalUrl
+                }
+            }.getOrDefault(originalUrl)
+        }
+    }
+
     override fun intercept(chain: Interceptor.Chain): Response {
         val originalRequest = chain.request()
 
-        // Dynamically redirect host and port if ApiConfig.BASE_URL was updated at runtime
-        val targetHttpUrl = runCatching {
-            val configuredUrl = ApiConfig.BASE_URL.toHttpUrlOrNull()
-            if (configuredUrl != null && (originalRequest.url.host != configuredUrl.host || originalRequest.url.port != configuredUrl.port)) {
-                originalRequest.url.newBuilder()
-                    .scheme(configuredUrl.scheme)
-                    .host(configuredUrl.host)
-                    .port(configuredUrl.port)
-                    .build()
-            } else {
-                originalRequest.url
-            }
-        }.getOrDefault(originalRequest.url)
+        // Dynamically redirect host and port if ApiConfig.BASE_URL was updated at runtime (Debug only)
+        val targetHttpUrl = resolveTargetUrl(originalRequest.url)
 
         // Retrieve the token from in-memory cache managed by SessionRepository
         val token = sessionRepository.getCachedToken()

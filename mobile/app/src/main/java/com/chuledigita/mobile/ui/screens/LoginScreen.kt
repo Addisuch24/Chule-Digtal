@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import com.chuledigita.mobile.data.remote.ApiConfig
+import com.chuledigita.mobile.data.remote.BuildVariantNetworkConfig
 import com.chuledigita.mobile.ui.components.AuthBackgroundWaves
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -56,7 +57,8 @@ fun LoginScreen(
     var password by remember { mutableStateOf("") }
     var isPasswordVisible by remember { mutableStateOf(false) }
     var showServerConfigDialog by remember { mutableStateOf(false) }
-    var serverUrlInput by remember { mutableStateOf(ApiConfig.BASE_URL) }
+    var serverUrlInput by remember { mutableStateOf(ApiConfig.getEffectiveBaseUrl()) }
+    var serverUrlError by remember { mutableStateOf<String?>(null) }
 
     val scrollState = rememberScrollState()
     val focusManager = LocalFocusManager.current
@@ -76,10 +78,11 @@ fun LoginScreen(
         AuthBackgroundWaves(modifier = Modifier.fillMaxSize())
 
         // Quick Server Settings Button in top right (Debug only)
-        if (com.chuledigita.mobile.BuildConfig.DEBUG) {
+        if (BuildVariantNetworkConfig.ALLOW_CUSTOM_SERVER_CONFIG) {
             IconButton(
                 onClick = {
-                    serverUrlInput = ApiConfig.BASE_URL
+                    serverUrlInput = ApiConfig.getEffectiveBaseUrl()
+                    serverUrlError = null
                     showServerConfigDialog = true
                 },
                 modifier = Modifier
@@ -191,14 +194,15 @@ fun LoginScreen(
                                     modifier = Modifier.fillMaxWidth()
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
-                                if (com.chuledigita.mobile.BuildConfig.DEBUG) {
+                                if (BuildVariantNetworkConfig.ALLOW_CUSTOM_SERVER_CONFIG) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.End
                                     ) {
                                         TextButton(
                                             onClick = {
-                                                serverUrlInput = ApiConfig.BASE_URL
+                                                serverUrlInput = ApiConfig.getEffectiveBaseUrl()
+                                                serverUrlError = null
                                                 showServerConfigDialog = true
                                             },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
@@ -322,13 +326,16 @@ fun LoginScreen(
             )
         }
 
-        // Server IP / Connection Configuration Dialog
-        if (showServerConfigDialog) {
+        // Debug-only Server URL / IP Configuration Dialog
+        if (BuildVariantNetworkConfig.ALLOW_CUSTOM_SERVER_CONFIG && showServerConfigDialog) {
             AlertDialog(
-                onDismissRequest = { showServerConfigDialog = false },
+                onDismissRequest = {
+                    serverUrlError = null
+                    showServerConfigDialog = false
+                },
                 title = {
                     Text(
-                        text = "Backend Server URL",
+                        text = "Debug Backend Server",
                         fontWeight = FontWeight.Bold,
                         color = BrandNavy
                     )
@@ -336,41 +343,51 @@ fun LoginScreen(
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            text = "Set backend API address. Hotspot IP: 192.168.137.176 | Wi-Fi IP: 192.168.188.3",
+                            text = "Active server: ${ApiConfig.getEffectiveBaseUrl()}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = BrandNavy
+                        )
+                        Text(
+                            text = "Enter a full http(s):// URL or IPv4[:port] (Debug builds only).",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
                         OutlinedTextField(
                             value = serverUrlInput,
-                            onValueChange = { serverUrlInput = it },
-                            label = { Text("API Base URL") },
+                            onValueChange = {
+                                serverUrlInput = it
+                                serverUrlError = null
+                            },
+                            label = { Text("Server URL or IPv4[:port]") },
+                            isError = serverUrlError != null,
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = { serverUrlInput = ApiConfig.HOTSPOT_BASE_URL },
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp)
+                        if (serverUrlError != null) {
+                            Text(
+                                text = serverUrlError ?: "",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ErrorColor
+                            )
+                        }
+                        if (BuildVariantNetworkConfig.PRESETS.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text("Hotspot (.176)", style = MaterialTheme.typography.labelSmall)
-                            }
-                            OutlinedButton(
-                                onClick = { serverUrlInput = ApiConfig.WIFI_BASE_URL },
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp)
-                            ) {
-                                Text("Wi-Fi (.3)", style = MaterialTheme.typography.labelSmall)
-                            }
-                            OutlinedButton(
-                                onClick = { serverUrlInput = ApiConfig.EMULATOR_BASE_URL },
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp)
-                            ) {
-                                Text("Emulator", style = MaterialTheme.typography.labelSmall)
+                                BuildVariantNetworkConfig.PRESETS.forEach { (label, presetUrl) ->
+                                    OutlinedButton(
+                                        onClick = {
+                                            serverUrlInput = presetUrl
+                                            serverUrlError = null
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(label, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
                             }
                         }
                     }
@@ -378,9 +395,17 @@ fun LoginScreen(
                 confirmButton = {
                     Button(
                         onClick = {
-                            ApiConfig.updateBaseUrl(context, serverUrlInput)
-                            viewModel.resetState()
-                            showServerConfigDialog = false
+                            val result = ApiConfig.updateBaseUrl(context, serverUrlInput)
+                            result.fold(
+                                onSuccess = {
+                                    serverUrlError = null
+                                    viewModel.resetState()
+                                    showServerConfigDialog = false
+                                },
+                                onFailure = { err ->
+                                    serverUrlError = err.message ?: "Invalid server address."
+                                }
+                            )
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = BrandNavy)
                     ) {
@@ -388,7 +413,10 @@ fun LoginScreen(
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { showServerConfigDialog = false }) {
+                    TextButton(onClick = {
+                        serverUrlError = null
+                        showServerConfigDialog = false
+                    }) {
                         Text("Cancel")
                     }
                 }
