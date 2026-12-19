@@ -59,7 +59,7 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
     }
 
     override val socketManager: SocketManager by lazy {
-        SocketManager(ApiConfig.BASE_URL)
+        SocketManager(ApiConfig.getEffectiveBaseUrl())
     }
 
     override val apiService: ApiService by lazy {

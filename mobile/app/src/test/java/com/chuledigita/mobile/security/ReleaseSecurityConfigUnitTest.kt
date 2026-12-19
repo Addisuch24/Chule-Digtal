@@ -32,6 +32,7 @@ class ReleaseSecurityConfigUnitTest {
         assertTrue(excludedEntries.contains("file" to "datastore/"))
         assertTrue(excludedEntries.contains("sharedpref" to "chule_session_pref.xml"))
         assertTrue(excludedEntries.contains("sharedpref" to "chule_device_prefs.xml"))
+        assertTrue(excludedEntries.contains("sharedpref" to "chule_network_prefs.xml"))
     }
 
     @Test
@@ -66,6 +67,10 @@ class ReleaseSecurityConfigUnitTest {
                 "<$sectionName> must exclude device token sharedpref",
                 excludedEntries.contains("sharedpref" to "chule_device_prefs.xml")
             )
+            assertTrue(
+                "<$sectionName> must exclude network preferences sharedpref",
+                excludedEntries.contains("sharedpref" to "chule_network_prefs.xml")
+            )
         }
     }
 
@@ -81,5 +86,43 @@ class ReleaseSecurityConfigUnitTest {
         assertTrue(proguard.contains("com.chuledigita.mobile.domain.model.**"))
         assertTrue(proguard.contains("com.chuledigita.mobile.data.remote.ApiService"))
         assertTrue(proguard.contains("io.socket.**"))
+    }
+
+    @Test
+    fun mainAndReleaseConfigsExcludeLocalDevelopmentAddresses() {
+        val mainNetworkConfig = resolveAppPath("src/main/res/xml/network_security_config.xml").readText()
+        assertTrue(!mainNetworkConfig.contains("""cleartextTrafficPermitted="true""""))
+        for (devAddress in listOf("192.168.188.3", "192.168.137.176", "10.0.2.2", "127.0.0.1", "localhost")) {
+            assertTrue(
+                "Main network_security_config.xml must not contain $devAddress",
+                !mainNetworkConfig.contains(devAddress)
+            )
+        }
+
+        val debugNetworkConfig = resolveAppPath("src/debug/res/xml/network_security_config.xml").readText()
+        assertTrue(debugNetworkConfig.contains("""cleartextTrafficPermitted="true""""))
+
+        val releaseVariantConfig = resolveAppPath("src/release/java/com/chuledigita/mobile/data/remote/BuildVariantNetworkConfig.kt").readText()
+        assertTrue(releaseVariantConfig.contains("ALLOW_CUSTOM_SERVER_CONFIG: Boolean = false"))
+        assertTrue(!releaseVariantConfig.contains("192.168."))
+        assertTrue(!releaseVariantConfig.contains("10.0.2.2"))
+
+        val apiConfigSource = resolveAppPath("src/main/java/com/chuledigita/mobile/data/remote/ApiConfig.kt").readText()
+        assertTrue(!apiConfigSource.contains("192.168.188.3"))
+        assertTrue(!apiConfigSource.contains("192.168.137.176"))
+
+        val loginScreenSource = resolveAppPath("src/main/java/com/chuledigita/mobile/ui/screens/LoginScreen.kt").readText()
+        assertTrue(!loginScreenSource.contains("192.168.188.3"))
+        assertTrue(!loginScreenSource.contains("192.168.137.176"))
+
+        val manifest = resolveAppPath("src/main/AndroidManifest.xml").readText()
+        assertTrue(!manifest.contains("""android:usesCleartextTraffic="true""""))
+
+        val gradleSource = resolveAppPath("build.gradle.kts").readText()
+        assertTrue(!gradleSource.contains("/home/"))
+        assertTrue(!Regex("""(?:storePassword|keyPassword)\s*=.*\?:\s*"""").containsMatchIn(gradleSource))
+
+        val authRepoSource = resolveAppPath("src/main/java/com/chuledigita/mobile/data/repository/AuthRepositoryImpl.kt").readText()
+        assertTrue(!authRepoSource.contains("MockDataProvider"))
     }
 }

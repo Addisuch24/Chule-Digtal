@@ -26,6 +26,9 @@ mobile/.gradle/
 mobile/build/
 mobile/.idea/
 mobile/local.properties
+mobile/keystore.properties
+*.jks
+*.keystore
 
 # Backups
 *_backup*/

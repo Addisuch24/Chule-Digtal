@@ -6,11 +6,13 @@
         <exclude domain="file" path="datastore/" />
         <exclude domain="sharedpref" path="chule_session_pref.xml" />
         <exclude domain="sharedpref" path="chule_device_prefs.xml" />
+        <exclude domain="sharedpref" path="chule_network_prefs.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="datastore/chule_user_session.preferences_pb" />
         <exclude domain="file" path="datastore/" />
         <exclude domain="sharedpref" path="chule_session_pref.xml" />
         <exclude domain="sharedpref" path="chule_device_prefs.xml" />
+        <exclude domain="sharedpref" path="chule_network_prefs.xml" />
     </device-transfer>
 </data-extraction-rules>

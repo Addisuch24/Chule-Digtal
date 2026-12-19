@@ -38,9 +38,17 @@ object RetrofitClient {
     /**
      * Creates and returns configured [ApiService] instance.
      */
-    fun createApiService(sessionRepository: SessionRepository, baseUrl: String = ApiConfig.BASE_URL): ApiService {
+    fun createApiService(
+        sessionRepository: SessionRepository,
+        baseUrl: String = ApiConfig.getEffectiveBaseUrl()
+    ): ApiService {
+        val effectiveBaseUrl = if (!BuildConfig.DEBUG || BuildConfig.ENFORCE_HTTPS) {
+            ApiConfig.normalizeAndValidateProductionUrl(ApiConfig.PRODUCTION_BASE_URL)
+        } else {
+            baseUrl
+        }
         return Retrofit.Builder()
-            .baseUrl(baseUrl)
+            .baseUrl(effectiveBaseUrl)
             .client(createOkHttpClient(sessionRepository))
             .addConverterFactory(GsonConverterFactory.create())
             .build()

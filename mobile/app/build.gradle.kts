@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -18,9 +20,19 @@ android {
     }
 
     buildTypes {
-        val productionApiUrl = (project.findProperty("CHULE_PRODUCTION_API_URL") as? String)
+        val rawProductionApiUrl = (project.findProperty("CHULE_PRODUCTION_API_URL") as? String)
+            ?.trim()
             ?.takeIf { it.isNotBlank() }
             ?: "https://chule-digita-backend.vercel.app/api/"
+        val trimmedProductionUrl = rawProductionApiUrl.trimEnd('/')
+        val productionApiUrl = if (trimmedProductionUrl.endsWith("/api")) {
+            "$trimmedProductionUrl/"
+        } else {
+            "$trimmedProductionUrl/api/"
+        }
+        require(productionApiUrl.startsWith("https://")) {
+            "CHULE_PRODUCTION_API_URL must use https:// (got: $productionApiUrl)"
+        }
 
         debug {
             buildConfigField("String", "PRODUCTION_API_URL", "\"$productionApiUrl\"")
@@ -36,14 +48,35 @@ android {
             buildConfigField("String", "PRODUCTION_API_URL", "\"$productionApiUrl\"")
             buildConfigField("Boolean", "ENFORCE_HTTPS", "true")
 
-            // Release signing configuration dynamically loaded from environment variables
+            // Release signing configuration loaded from environment variables or gitignored keystore.properties
+            val keystorePropsFile = rootProject.file("keystore.properties")
+            val keystoreProps = Properties()
+            if (keystorePropsFile.exists()) {
+                keystorePropsFile.inputStream().use { stream -> keystoreProps.load(stream) }
+            }
             val keystorePath = System.getenv("KEYSTORE_PATH")
-            if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
+                ?.takeIf { it.isNotBlank() }
+                ?: keystoreProps.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+            val storePass = System.getenv("KEYSTORE_PASSWORD")
+                ?.takeIf { it.isNotBlank() }
+                ?: keystoreProps.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+            val alias = System.getenv("KEY_ALIAS")
+                ?.takeIf { it.isNotBlank() }
+                ?: keystoreProps.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+            val keyPass = System.getenv("KEY_PASSWORD")
+                ?.takeIf { it.isNotBlank() }
+                ?: keystoreProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
+            if (!keystorePath.isNullOrBlank() &&
+                !storePass.isNullOrBlank() &&
+                !alias.isNullOrBlank() &&
+                !keyPass.isNullOrBlank() &&
+                file(keystorePath).exists()
+            ) {
                 val releaseSigning = signingConfigs.create("release") {
                     storeFile = file(keystorePath)
-                    storePassword = System.getenv("KEYSTORE_PASSWORD")
-                    keyAlias = System.getenv("KEY_ALIAS")
-                    keyPassword = System.getenv("KEY_PASSWORD")
+                    storePassword = storePass
+                    keyAlias = alias
+                    keyPassword = keyPass
                 }
                 signingConfig = releaseSigning
             }
