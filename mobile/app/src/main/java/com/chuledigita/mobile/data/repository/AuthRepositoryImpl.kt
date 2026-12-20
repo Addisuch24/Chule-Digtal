@@ -62,15 +62,15 @@ class AuthRepositoryImpl(
                 }
             } else {
                 val errorJson = response.errorBody()?.string()
-                val fallback = when (response.code()) {
-                    401 -> "Invalid username or password."
-                    403 -> "Your account is suspended. Please contact the Super Admin."
-                    else -> "Authentication failed (HTTP ${response.code()})"
-                }
-                Result.failure(Exception(parseErrorMessage(errorJson, fallback)))
+                val parsedMessage = parseErrorMessage(errorJson, fallback = "")
+                val message = LoginErrorMapper.mapHttpError(
+                    statusCode = response.code(),
+                    serverMessage = parsedMessage.ifBlank { null }
+                )
+                Result.failure(Exception(message))
             }
         } catch (e: Exception) {
-            Result.failure(Exception(e.message ?: "Network error during login."))
+            Result.failure(Exception(LoginErrorMapper.mapThrowable(e)))
         }
     }
 

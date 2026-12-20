@@ -114,6 +114,12 @@ class ReleaseSecurityConfigUnitTest {
         val loginScreenSource = resolveAppPath("src/main/java/com/chuledigita/mobile/ui/screens/LoginScreen.kt").readText()
         assertTrue(!loginScreenSource.contains("192.168.188.3"))
         assertTrue(!loginScreenSource.contains("192.168.137.176"))
+        assertTrue(loginScreenSource.contains("BuildConfig.DEBUG && BuildVariantNetworkConfig.ALLOW_CUSTOM_SERVER_CONFIG"))
+
+        val settingsScreenSource = resolveAppPath("src/main/java/com/chuledigita/mobile/ui/screens/SettingsScreen.kt").readText()
+        assertTrue(!settingsScreenSource.contains("Change Server"))
+        assertTrue(!settingsScreenSource.contains("Server IP"))
+        assertTrue(!settingsScreenSource.contains("ApiConfig"))
 
         val manifest = resolveAppPath("src/main/AndroidManifest.xml").readText()
         assertTrue(!manifest.contains("""android:usesCleartextTraffic="true""""))

@@ -115,9 +115,10 @@ class ResilientProductionDnsUnitTest {
             }
         """.trimIndent()
 
-        val parsed = ResilientProductionDns.parseDohAnswersJson(json)
+        val parsed = ResilientProductionDns.parseDohAnswersJson(json, "chule-digita-backend.vercel.app")
         assertNotNull(parsed)
         assertEquals(listOf("64.29.17.67", "216.198.79.67"), parsed!!.addresses.map { it.hostAddress })
+        assertTrue(parsed.addresses.all { it.hostName == "chule-digita-backend.vercel.app" })
         assertEquals(273L, parsed.ttlSeconds)
 
         val nxdomain = ResilientProductionDns.parseDohAnswersJson("""{"Status": 3, "Answer": []}""")

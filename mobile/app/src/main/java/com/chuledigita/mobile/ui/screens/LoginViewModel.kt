@@ -24,6 +24,10 @@ class LoginViewModel(
     val uiState: StateFlow<LoginUiState> = _uiState.asStateFlow()
 
     fun login(username: String, password: String) {
+        if (_uiState.value is LoginUiState.Loading) {
+            return
+        }
+
         val trimmedUsername = username.trim()
         
         if (trimmedUsername.isBlank()) {
@@ -44,7 +48,7 @@ class LoginViewModel(
                     _uiState.value = LoginUiState.Success(session)
                 },
                 onFailure = { exception ->
-                    _uiState.value = LoginUiState.Error(exception.message ?: "Invalid username or password.")
+                    _uiState.value = LoginUiState.Error(exception.message ?: "Invalid username or password")
                 }
             )
         }
