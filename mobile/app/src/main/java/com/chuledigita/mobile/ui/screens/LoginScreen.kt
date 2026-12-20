@@ -28,6 +28,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import com.chuledigita.mobile.BuildConfig
 import com.chuledigita.mobile.data.remote.ApiConfig
 import com.chuledigita.mobile.data.remote.BuildVariantNetworkConfig
+import com.chuledigita.mobile.data.remote.RetrofitClient
 import com.chuledigita.mobile.ui.components.AuthBackgroundWaves
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -63,6 +64,10 @@ fun LoginScreen(
 
     val scrollState = rememberScrollState()
     val focusManager = LocalFocusManager.current
+
+    LaunchedEffect(Unit) {
+        RetrofitClient.prewarmProductionConnection(ApiConfig.getEffectiveBaseUrl())
+    }
 
     LaunchedEffect(uiState) {
         if (uiState is LoginUiState.Success) {

@@ -12,6 +12,8 @@ import com.chuledigita.mobile.domain.repository.CustomerRepository
 import com.chuledigita.mobile.domain.repository.FinancialRepository
 import com.chuledigita.mobile.domain.repository.NoteRepository
 import com.chuledigita.mobile.domain.repository.OrderRepository
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,6 +38,8 @@ class DashboardViewModel(
     private val _uiState = MutableStateFlow<DashboardUiState>(DashboardUiState.Loading)
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
 
+    private var isFetchingDashboard = false
+
     init {
         loadDashboard()
         _notificationRepository?.let { repo ->
@@ -55,8 +59,14 @@ class DashboardViewModel(
     }
 
     fun loadDashboard() {
+        if (isFetchingDashboard) {
+            return
+        }
+        isFetchingDashboard = true
         viewModelScope.launch {
-            _uiState.value = DashboardUiState.Loading
+            if (_uiState.value !is DashboardUiState.Success) {
+                _uiState.value = DashboardUiState.Loading
+            }
             try {
                 var customersCount = 0
                 var ordersCount = 0
@@ -100,54 +110,49 @@ class DashboardViewModel(
                             date = formatDisplayDate(noteDto.createdAt)
                         )
                     } ?: emptyList()
-                }
 
-                // Explicitly refresh global notes count to guarantee 100% freshness when refreshing dashboard
-                val globalNotesResult = _noteRepository.getGlobalNotes()
-                if (globalNotesResult.isSuccess) {
-                    val freshNotes = globalNotesResult.getOrNull() ?: emptyList()
-                    notesCount = freshNotes.size
-                }
-
-                // Explicitly refresh customers count to guarantee 100% real count directly from database
-                val customersResult = _customerRepository.getCustomers()
-                if (customersResult.isSuccess) {
-                    val freshCustomers = customersResult.getOrNull() ?: emptyList()
-                    customersCount = freshCustomers.size
-                }
-
-                _uiState.value = DashboardUiState.Success(
-                    notesCount = notesCount,
-                    ordersCount = ordersCount,
-                    customersCount = customersCount,
-                    currentBalance = currentBalance,
-                    totalDebit = totalDebit,
-                    totalCredit = totalCredit,
-                    recentOrders = recentOrders,
-                    recentNotes = recentNotes
-                )
-            } catch (e: Exception) {
-                // Fallback: try loading from repositories if dashboard summary fails
-                try {
-                    val globalNotesResult = _noteRepository.getGlobalNotes()
-                    val notesCount = globalNotesResult.getOrNull()?.size ?: 0
-                    val customersResult = _customerRepository.getCustomers()
-                    val custCount = customersResult.getOrNull()?.size ?: 0
                     _uiState.value = DashboardUiState.Success(
                         notesCount = notesCount,
-                        ordersCount = 0,
-                        customersCount = custCount,
-                        currentBalance = 0.0,
-                        totalDebit = 0.0,
-                        totalCredit = 0.0
+                        ordersCount = ordersCount,
+                        customersCount = customersCount,
+                        currentBalance = currentBalance,
+                        totalDebit = totalDebit,
+                        totalCredit = totalCredit,
+                        recentOrders = recentOrders,
+                        recentNotes = recentNotes
                     )
-                } catch (_: Exception) {
-                    _uiState.value = DashboardUiState.Error(
-                        e.message ?: "የኔትወርክ ስህተት አጋጥሟል። እባክዎ የኢንተርኔት ግንኙነትዎን ያረጋግጡ።"
-                    )
+                } else {
+                    loadFallbackCountsParallel()
                 }
+            } catch (e: Exception) {
+                try {
+                    loadFallbackCountsParallel()
+                } catch (_: Exception) {
+                    if (_uiState.value !is DashboardUiState.Success) {
+                        _uiState.value = DashboardUiState.Error(
+                            e.message ?: "የኔትወርክ ስህተት አጋጥሟል። እባክዎ የኢንተርኔት ግንኙነትዎን ያረጋግጡ።"
+                        )
+                    }
+                }
+            } finally {
+                isFetchingDashboard = false
             }
         }
+    }
+
+    private suspend fun loadFallbackCountsParallel() = coroutineScope {
+        val notesDeferred = async { _noteRepository.getGlobalNotes() }
+        val customersDeferred = async { _customerRepository.getCustomers() }
+        val notesCount = notesDeferred.await().getOrNull()?.size ?: 0
+        val customersCount = customersDeferred.await().getOrNull()?.size ?: 0
+        _uiState.value = DashboardUiState.Success(
+            notesCount = notesCount,
+            ordersCount = 0,
+            customersCount = customersCount,
+            currentBalance = 0.0,
+            totalDebit = 0.0,
+            totalCredit = 0.0
+        )
     }
 
     private fun formatDisplayDate(dateStr: String?): String {

@@ -1,6 +1,7 @@
 package com.chuledigita.mobile.data.repository
 
 import com.chuledigita.mobile.data.remote.ApiService
+import com.chuledigita.mobile.data.remote.LoginPerformanceTracker
 import com.chuledigita.mobile.data.remote.model.ApiErrorResponse
 import com.chuledigita.mobile.data.remote.model.ChangePasswordRequest
 import com.chuledigita.mobile.data.remote.model.LoginRequest
@@ -55,7 +56,12 @@ class AuthRepositoryImpl(
                         token = authData.token,
                         accountRole = userDto.accountRole ?: "NORMAL_MEMBER"
                     )
+                    val persistStartNs = System.nanoTime()
                     sessionRepository.saveSession(userSession)
+                    LoginPerformanceTracker.markTokenPersist(
+                        durationNs = System.nanoTime() - persistStartNs,
+                        succeeded = true
+                    )
                     Result.success(userSession)
                 } else {
                     Result.failure(Exception(loginResponse?.message ?: "Login failed"))
@@ -150,7 +156,10 @@ class AuthRepositoryImpl(
             val response = apiService.getProfile()
             if (response.isSuccessful && response.body()?.success == true && response.body()?.data != null) {
                 val userDto = response.body()!!.data!!
-                val token = sessionRepository.getCachedToken() ?: ""
+                val token = sessionRepository.getCachedToken()
+                if (token.isNullOrBlank()) {
+                    return Result.failure(Exception("Session expired. Please sign in again."))
+                }
                 val session = UserSession(
                     id = userDto.id,
                     fullName = userDto.fullName ?: userDto.username ?: "",

@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.chuledigita.mobile.ChuleApplication
+import com.chuledigita.mobile.data.remote.LoginPerformanceTracker
 import com.chuledigita.mobile.domain.repository.AuthRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -40,8 +41,10 @@ class LoginViewModel(
             return
         }
 
+        LoginPerformanceTracker.markButtonClick()
+        _uiState.value = LoginUiState.Loading
+
         viewModelScope.launch {
-            _uiState.value = LoginUiState.Loading
             val result = authRepository.login(trimmedUsername, password)
             result.fold(
                 onSuccess = { session ->
