@@ -19,6 +19,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.chuledigita.mobile.ChuleApplication
 import com.chuledigita.mobile.data.local.SessionPreferences
+import com.chuledigita.mobile.data.remote.LoginPerformanceTracker
 import com.chuledigita.mobile.domain.model.NotificationType
 import com.chuledigita.mobile.notifications.InAppPopUpState
 import com.chuledigita.mobile.ui.components.InAppNotificationBanner
@@ -39,10 +40,13 @@ fun AppNavigation(
     val notifNavManager = application.container.notificationNavigationManager
     val deviceTokenManager = application.container.deviceTokenManager
     val sessionRepo = application.container.sessionRepository
+    val authRepo = application.container.authRepository
     val socketManager = application.container.socketManager
     val inAppManager = notificationRepo.inAppNotificationManager
     val popUpState by inAppManager.currentPopUp.collectAsStateWithLifecycle()
-    val currentSession by sessionRepo.userSessionFlow.collectAsStateWithLifecycle(initialValue = null)
+    val currentSession by sessionRepo.userSessionFlow.collectAsStateWithLifecycle(
+        initialValue = sessionRepo.getCachedSession()
+    )
 
     val logoutAction: () -> Unit = {
         SessionPreferences.setLoggedIn(context, false)
@@ -53,6 +57,29 @@ fun AppNavigation(
         }
         navController.navigate(Screen.Login.route) {
             popUpTo(0) { inclusive = true }
+        }
+    }
+
+    // Restore persisted active session directly to Dashboard without blocking on a Splash screen,
+    // then verify freshness of role & active status asynchronously against /api/auth/me.
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        if (SessionPreferences.isLoggedIn(context)) {
+            val existingSession = sessionRepo.getCachedSession() ?: sessionRepo.userSessionFlow.first()
+            if (existingSession != null && existingSession.token.isNotBlank()) {
+                if (navController.currentDestination?.route == Screen.Login.route) {
+                    val target = notifNavManager.consumePendingDestination()
+                    navController.navigate(target ?: Screen.Dashboard.route) {
+                        popUpTo(Screen.Login.route) { inclusive = true }
+                    }
+                }
+                val profileResult = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    authRepo.getProfile()
+                }
+                val refreshed = profileResult.getOrNull()
+                if ((refreshed != null && !refreshed.isActive) || sessionRepo.getCachedToken().isNullOrBlank()) {
+                    logoutAction()
+                }
+            }
         }
     }
 
@@ -152,15 +179,21 @@ fun AppNavigation(
             LoginScreen(
                 onLoginSuccess = {
                     SessionPreferences.setLoggedIn(context, true)
-                    // Associate user session with device push token
-                    CoroutineScope(Dispatchers.IO).launch {
-                        val session = sessionRepo.userSessionFlow.first()
-                        session?.let { deviceTokenManager.registerDevice(it.id) }
-                    }
                     val target = notifNavManager.consumePendingDestination()
                     val destination = target ?: Screen.Dashboard.route
                     navController.navigate(destination) {
                         popUpTo(Screen.Login.route) { inclusive = true }
+                    }
+                    LoginPerformanceTracker.markDashboardNavigated()
+                    // Associate user session with device push token asynchronously without delaying navigation
+                    val cachedUserId = sessionRepo.getCachedSession()?.id
+                    if (cachedUserId != null) {
+                        deviceTokenManager.registerDevice(cachedUserId)
+                    } else {
+                        CoroutineScope(Dispatchers.IO).launch {
+                            val session = sessionRepo.userSessionFlow.first()
+                            session?.let { deviceTokenManager.registerDevice(it.id) }
+                        }
                     }
                 },
                 onSignUpClick = {

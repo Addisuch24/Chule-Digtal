@@ -2,29 +2,47 @@ package com.chuledigita.mobile.data.remote
 
 import com.chuledigita.mobile.BuildConfig
 import com.chuledigita.mobile.domain.repository.SessionRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Singleton factory for configuring OkHttpClient and Retrofit API Service.
+ * Singleton factory for configuring OkHttpClient, HTTP/2 connection pooling,
+ * non-blocking connection pre-warming, and Retrofit API Service.
  */
 object RetrofitClient {
 
-    /**
-     * Builds and returns OkHttpClient configured with authentication and logging interceptors.
-     */
-    private fun createOkHttpClient(sessionRepository: SessionRepository): OkHttpClient {
-        val builder = OkHttpClient.Builder()
+    private const val PREWARM_COOLDOWN_MS = 45_000L
+    private val lastPrewarmAttemptMs = AtomicLong(0L)
+    private val prewarmScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val sharedBaseOkHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
             .dns(ResilientProductionDns.shared)
+            .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
             .connectTimeout(ApiConfig.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(ApiConfig.READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            // Add automatic JWT header injection interceptor using cached token
+            .retryOnConnectionFailure(true)
+            .eventListenerFactory(LoginPerformanceTracker.eventListenerFactory)
+            .build()
+    }
+
+    /**
+     * Builds and returns an OkHttpClient sharing the global DNS and HTTP/2 connection pool.
+     */
+    private fun createOkHttpClient(sessionRepository: SessionRepository): OkHttpClient {
+        val builder = sharedBaseOkHttpClient.newBuilder()
             .addInterceptor(AuthInterceptor(sessionRepository))
 
-        // Enable HTTP header logging in debug mode with sensitive headers redacted
         if (BuildConfig.DEBUG) {
             val loggingInterceptor = HttpLoggingInterceptor().apply {
                 level = HttpLoggingInterceptor.Level.HEADERS
@@ -37,14 +55,37 @@ object RetrofitClient {
     }
 
     /**
-     * Builds an OkHttpClient for Socket.IO WebSocket transport sharing the resilient DNS resolver.
+     * Builds an OkHttpClient for Socket.IO WebSocket transport sharing the resilient DNS resolver
+     * and base dispatcher/pool resources.
      */
     fun createSocketOkHttpClient(): OkHttpClient {
-        return OkHttpClient.Builder()
-            .dns(ResilientProductionDns.shared)
-            .connectTimeout(ApiConfig.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            .readTimeout(ApiConfig.READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            .build()
+        return sharedBaseOkHttpClient.newBuilder().build()
+    }
+
+    /**
+     * Pre-warms DNS resolution, TLS handshake, HTTP/2 connection pool, and the Vercel function
+     * off the main thread so Sign In executes immediately over a warm connection.
+     */
+    fun prewarmProductionConnection(baseUrl: String = ApiConfig.getEffectiveBaseUrl()) {
+        val now = System.currentTimeMillis()
+        val prev = lastPrewarmAttemptMs.get()
+        if (now - prev < PREWARM_COOLDOWN_MS) {
+            return
+        }
+        if (!lastPrewarmAttemptMs.compareAndSet(prev, now)) {
+            return
+        }
+
+        prewarmScope.launch {
+            runCatching {
+                val healthUrl = "${baseUrl.trimEnd('/')}/health"
+                val request = Request.Builder()
+                    .url(healthUrl)
+                    .get()
+                    .build()
+                sharedBaseOkHttpClient.newCall(request).execute().use { /* consume & pool connection */ }
+            }
+        }
     }
 
     /**

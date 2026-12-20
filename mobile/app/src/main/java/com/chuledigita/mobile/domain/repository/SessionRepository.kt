@@ -15,6 +15,11 @@ interface SessionRepository {
      */
     fun getCachedToken(): String?
 
+    /**
+     * Synchronously returns the current user session if available in memory.
+     */
+    fun getCachedSession(): UserSession? = null
+
     suspend fun saveSession(session: UserSession)
     suspend fun saveToken(token: String)
     suspend fun clearSession()

@@ -48,9 +48,14 @@ fun DashboardScreen(
     viewModel: DashboardViewModel = viewModel(factory = DashboardViewModel.Factory)
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    var isInitialResume by remember { mutableStateOf(true) }
 
     androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
-        viewModel.loadDashboard()
+        if (isInitialResume) {
+            isInitialResume = false
+        } else {
+            viewModel.loadDashboard()
+        }
         onPauseOrDispose { }
     }
 

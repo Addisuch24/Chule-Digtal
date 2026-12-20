@@ -65,14 +65,22 @@ class AuthInterceptor(private val sessionRepository: SessionRepository) : Interc
         // Dynamically redirect host and port if ApiConfig.BASE_URL was updated at runtime (Debug only)
         val targetHttpUrl = resolveTargetUrl(originalRequest.url)
 
-        // Retrieve the token from in-memory cache managed by SessionRepository
-        val token = sessionRepository.getCachedToken()
+        val path = originalRequest.url.encodedPath
+        val isPublicAuthPath =
+            path.endsWith("/auth/login") ||
+            path.endsWith("/auth/register") ||
+            path.endsWith("/auth/invitations/validate") ||
+            path.endsWith("/health") ||
+            path.endsWith("/health/ready")
 
         val requestBuilder = originalRequest.newBuilder().url(targetHttpUrl)
 
-        // Inject Bearer token if it exists and Authorization header is not already specified
-        if (!token.isNullOrBlank() && originalRequest.header("Authorization") == null) {
-            requestBuilder.addHeader("Authorization", "Bearer $token")
+        // Skip token storage lookups for public auth/health endpoints to minimize login latency
+        if (!isPublicAuthPath && originalRequest.header("Authorization") == null) {
+            val token = sessionRepository.getCachedToken()
+            if (!token.isNullOrBlank()) {
+                requestBuilder.addHeader("Authorization", "Bearer $token")
+            }
         }
 
         val startTime = System.currentTimeMillis()
@@ -84,11 +92,6 @@ class AuthInterceptor(private val sessionRepository: SessionRepository) : Interc
 
             // If an authenticated request (excluding public login/register/validation) returns 401,
             // the session token has expired, been revoked, or the account was suspended.
-            val path = originalRequest.url.encodedPath
-            val isPublicAuthPath =
-                path.endsWith("/auth/login") ||
-                path.endsWith("/auth/register") ||
-                path.endsWith("/auth/invitations/validate")
             if (response.code == 401 && !isPublicAuthPath) {
                 sessionRepository.clearSessionSync()
             }

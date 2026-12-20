@@ -30,13 +30,17 @@ class ResilientProductionDnsUnitTest {
     }
 
     @Test
-    fun fallsBackToDohWhenHotspotSystemDnsFailsWithNxdomain() {
+    fun fallsBackToDohAndNegativeCachesBrokenHotspotDnsWithinTtl() {
         val dohAddr = InetAddress.getByAddress(byteArrayOf(216.toByte(), 198.toByte(), 79, 67))
+        var systemCalls = 0
         var dohCalls = 0
         var nowMs = 1_000L
 
         val resolver = ResilientProductionDns(
-            systemLookup = { throw UnknownHostException("Unable to resolve host \"chule-digita-backend.vercel.app\": No address associated with hostname") },
+            systemLookup = {
+                systemCalls += 1
+                throw UnknownHostException("Unable to resolve host \"chule-digita-backend.vercel.app\": No address associated with hostname")
+            },
             dohLookup = {
                 dohCalls += 1
                 ResilientProductionDns.DohLookupResult(
@@ -49,18 +53,21 @@ class ResilientProductionDnsUnitTest {
 
         val first = resolver.lookup("chule-digita-backend.vercel.app")
         assertEquals(listOf(dohAddr), first)
+        assertEquals(1, systemCalls)
         assertEquals(1, dohCalls)
 
-        // Cached within TTL
+        // Within negative-cache + DoH TTL window: skips broken system DNS AND skips DoH
         nowMs = 30_000L
         val second = resolver.lookup("chule-digita-backend.vercel.app")
         assertEquals(listOf(dohAddr), second)
+        assertEquals(1, systemCalls)
         assertEquals(1, dohCalls)
 
-        // Refreshes after TTL expiry
+        // Refreshes cleanly after TTL expiry
         nowMs = 62_000L
         val third = resolver.lookup("chule-digita-backend.vercel.app")
         assertEquals(listOf(dohAddr), third)
+        assertEquals(2, systemCalls)
         assertEquals(2, dohCalls)
     }
 

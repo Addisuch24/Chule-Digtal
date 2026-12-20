@@ -121,6 +121,13 @@ class ReleaseSecurityConfigUnitTest {
         assertTrue(!settingsScreenSource.contains("Server IP"))
         assertTrue(!settingsScreenSource.contains("ApiConfig"))
 
+        val appNavigationSource = resolveAppPath("src/main/java/com/chuledigita/mobile/ui/navigation/AppNavigation.kt").readText()
+        assertTrue(appNavigationSource.contains("startDestination = Screen.Login.route"))
+        assertTrue(appNavigationSource.contains("session.isSuperAdmin"))
+
+        val dashboardVmSource = resolveAppPath("src/main/java/com/chuledigita/mobile/ui/screens/DashboardViewModel.kt").readText()
+        assertTrue(!dashboardVmSource.contains("Explicitly refresh global notes count"))
+
         val manifest = resolveAppPath("src/main/AndroidManifest.xml").readText()
         assertTrue(!manifest.contains("""android:usesCleartextTraffic="true""""))
 

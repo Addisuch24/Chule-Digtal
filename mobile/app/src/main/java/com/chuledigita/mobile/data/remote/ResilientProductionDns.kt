@@ -39,6 +39,7 @@ class ResilientProductionDns internal constructor(
     )
 
     private val cache = ConcurrentHashMap<String, CachedEntry>()
+    private val lastSystemFailureMs = ConcurrentHashMap<String, Long>()
 
     override fun lookup(hostname: String): List<InetAddress> {
         val trimmedHost = hostname.trim()
@@ -46,9 +47,25 @@ class ResilientProductionDns internal constructor(
             throw UnknownHostException("Empty hostname")
         }
 
+        // Fast-path: if system DNS failed recently and we have a valid DoH entry within TTL,
+        // avoid stalling every request against broken hotspot DNS proxies.
+        val cacheKey = trimmedHost.lowercase()
+        val now = clockMs()
+        val cached = cache[cacheKey]
+        val recentSysFail = lastSystemFailureMs[cacheKey]
+        if (cached != null &&
+            now < cached.expiresAtMs &&
+            cached.addresses.isNotEmpty() &&
+            recentSysFail != null &&
+            (now - recentSysFail) < SYSTEM_DNS_NEGATIVE_TTL_MS
+        ) {
+            return cached.addresses
+        }
+
         val systemFailure: UnknownHostException = try {
             val resolved = systemLookup(trimmedHost)
             if (resolved.isNotEmpty()) {
+                lastSystemFailureMs.remove(cacheKey)
                 return resolved
             }
             UnknownHostException("System DNS returned no addresses for $trimmedHost")
@@ -60,14 +77,13 @@ class ResilientProductionDns internal constructor(
             }
         }
 
+        lastSystemFailureMs[cacheKey] = now
+
         // Never forward local/private/raw-IP hostnames to external DoH resolvers
         if (isIpLiteral(trimmedHost) || ApiConfig.isPrivateOrLocalHost(trimmedHost)) {
             throw systemFailure
         }
 
-        val cacheKey = trimmedHost.lowercase()
-        val now = clockMs()
-        val cached = cache[cacheKey]
         if (cached != null && now < cached.expiresAtMs && cached.addresses.isNotEmpty()) {
             return cached.addresses
         }
@@ -94,6 +110,7 @@ class ResilientProductionDns internal constructor(
         private const val MIN_CACHE_TTL_SECONDS = 30L
         private const val DEFAULT_TTL_SECONDS = 60L
         private const val MAX_CACHE_TTL_SECONDS = 300L
+        private const val SYSTEM_DNS_NEGATIVE_TTL_MS = 60_000L
 
         private val IPV4_REGEX = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
 
