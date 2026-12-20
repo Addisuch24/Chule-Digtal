@@ -25,6 +25,7 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import com.chuledigita.mobile.BuildConfig
 import com.chuledigita.mobile.data.remote.ApiConfig
 import com.chuledigita.mobile.data.remote.BuildVariantNetworkConfig
 import com.chuledigita.mobile.ui.components.AuthBackgroundWaves
@@ -77,8 +78,8 @@ fun LoginScreen(
         // Decorative fluid wave background
         AuthBackgroundWaves(modifier = Modifier.fillMaxSize())
 
-        // Quick Server Settings Button in top right (Debug only)
-        if (BuildVariantNetworkConfig.ALLOW_CUSTOM_SERVER_CONFIG) {
+        // Quick Server Settings Button in top right (Debug only; stripped in Release)
+        if (BuildConfig.DEBUG && BuildVariantNetworkConfig.ALLOW_CUSTOM_SERVER_CONFIG) {
             IconButton(
                 onClick = {
                     serverUrlInput = ApiConfig.getEffectiveBaseUrl()
@@ -193,8 +194,8 @@ fun LoginScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     modifier = Modifier.fillMaxWidth()
                                 )
-                                Spacer(modifier = Modifier.height(6.dp))
-                                if (BuildVariantNetworkConfig.ALLOW_CUSTOM_SERVER_CONFIG) {
+                                if (BuildConfig.DEBUG && BuildVariantNetworkConfig.ALLOW_CUSTOM_SERVER_CONFIG) {
+                                    Spacer(modifier = Modifier.height(6.dp))
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.End
@@ -326,8 +327,8 @@ fun LoginScreen(
             )
         }
 
-        // Debug-only Server URL / IP Configuration Dialog
-        if (BuildVariantNetworkConfig.ALLOW_CUSTOM_SERVER_CONFIG && showServerConfigDialog) {
+        // Debug-only Server URL / IP Configuration Dialog (stripped in Release)
+        if (BuildConfig.DEBUG && BuildVariantNetworkConfig.ALLOW_CUSTOM_SERVER_CONFIG && showServerConfigDialog) {
             AlertDialog(
                 onDismissRequest = {
                     serverUrlError = null

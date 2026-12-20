@@ -99,7 +99,9 @@ class ResilientProductionDns internal constructor(
 
         private val DOH_ENDPOINTS = listOf(
             "https://1.1.1.1/dns-query",
-            "https://8.8.8.8/resolve"
+            "https://8.8.8.8/resolve",
+            "https://1.0.0.1/dns-query",
+            "https://8.8.4.4/resolve"
         )
 
         val shared: ResilientProductionDns by lazy { ResilientProductionDns() }
@@ -137,7 +139,7 @@ class ResilientProductionDns internal constructor(
             return !ApiConfig.isPrivateOrLocalHost(hostAddress)
         }
 
-        internal fun parseDohAnswersJson(jsonBody: String): DohLookupResult? {
+        internal fun parseDohAnswersJson(jsonBody: String, hostname: String? = null): DohLookupResult? {
             val rootEl = runCatching { JsonParser.parseString(jsonBody) }.getOrNull() ?: return null
             if (!rootEl.isJsonObject) return null
             val root = rootEl.asJsonObject
@@ -164,7 +166,12 @@ class ResilientProductionDns internal constructor(
                     continue
                 }
                 val bytes = ip.split('.').map { it.toInt().toByte() }.toByteArray()
-                val inetAddr = InetAddress.getByAddress(bytes)
+                val cleanHostname = hostname?.trim()?.takeIf { it.isNotEmpty() }
+                val inetAddr = if (cleanHostname != null) {
+                    InetAddress.getByAddress(cleanHostname, bytes)
+                } else {
+                    InetAddress.getByAddress(bytes)
+                }
                 if (isPublicRoutableAddress(inetAddr)) {
                     addresses.add(inetAddr)
                     val ttl = runCatching { entry.get("TTL")?.asLong }.getOrNull() ?: DEFAULT_TTL_SECONDS
@@ -196,7 +203,7 @@ class ResilientProductionDns internal constructor(
                             return@use null
                         }
                         val body = response.body?.string() ?: return@use null
-                        parseDohAnswersJson(body)
+                        parseDohAnswersJson(body, hostname)
                     }
                 }.getOrNull()
 
